@@ -4,13 +4,37 @@ pub const MAX_DEPTH: u64 = 1024
 priv const ROOT: u64 = std.u64.MAX
 priv const NO_LITERAL: u32 = std.u32.MAX
 
-@inline(always)
-priv fn space(s: [u8], start: u64) -> u64 {
+// Consume the common single space and newline-plus-indentation cases
+// inline. All other whitespace, including mixed CRLF and tabs, uses the
+// same four-byte alphabet in the general loop.
+@inline(always) @overflow(wrap)
+priv fn space(s: [u8], i: u64) -> u64 {
+    if i >= s.len() || s[i] > ' ' { return i }
+    let c = s[i]
+    let j = i + 1
+    if c == '\n' && j + 32 < s.len() {
+        let b = std.simd.u8x32.load(s, j)
+        j += (b != ' ').bitmask().trailing_zeros().to_u64()
+    } else if c != ' ' {
+        return whitespace(s, i)
+    }
+    if j >= s.len() || s[j] > ' ' { return j }
+    whitespace(s, j)
+}
+
+@inline(never) @overflow(wrap)
+priv fn whitespace(s: [u8], start: u64) -> u64 {
     let i = start
     while i < s.len() && s[i] <= ' ' {
         let c = s[i]
         if c != ' ' && c != '\r' && c != '\n' && c != '\t' { break }
         i += 1
+        // Pretty-printed input commonly has a line feed followed by a
+        // run of spaces. Stop on the first different byte, even a tab.
+        if i + 32 <= s.len() && s[i] == ' ' {
+            let b = std.simd.u8x32.load(s, i)
+            i += (b != ' ').bitmask().trailing_zeros().to_u64()
+        }
     }
     i
 }
@@ -62,6 +86,46 @@ priv fn more_literals(src: [u8], mut at: u64, mut nodes: Vec<Token>) -> u32 {
     (nodes.len() - start).to_u32()
 }
 
+// Keep compact numeric runs in one loop. A different type or whitespace
+// returns control to the ordinary separator and value checks.
+@inline(never) @overflow(wrap)
+priv fn more_numbers(s: [u8], mut at: u64, mut nodes: Vec<Token>) -> u32 fails { Error } {
+    let start = nodes.len()
+    let i = at
+    while i + 1 < s.len() && s[i] == ',' {
+        let c = s[i + 1]
+        if c != '-' && !digit(c) { break }
+        i += 1
+        nodes.push(number(s, mut i)?)
+    }
+    at = i
+    (nodes.len() - start).to_u32()
+}
+
+// Consume runs of compact decimal pairs, common in coordinates and ranges.
+// The previous pair already passed the depth check. Only commit a sibling
+// once both numbers and every intervening delimiter have matched.
+@inline(never) @overflow(wrap)
+priv fn more_pairs(s: [u8], mut at: u64, mut nodes: Vec<Token>) -> u32 {
+    let count = 0u32
+    let i = at
+    while i + 2 < s.len() && s[i] == ',' && s[i + 1] == '[' {
+        let j = i + 2
+        let x = fixed_decimal(s, mut j)
+        if x == 0 || s[j] != ',' { break }
+        j += 1
+        let y = fixed_decimal(s, mut j)
+        if y == 0 || s[j] != ']' { break }
+        nodes.push(Token { tag: ARRAY, size: 2, data: nodes.len() + 3 })
+        nodes.push(Token { tag: FLOAT, size: 0, data: x })
+        nodes.push(Token { tag: FLOAT, size: 0, data: y })
+        i = j + 1
+        count += 1
+    }
+    at = i
+    count
+}
+
 // Estimate the node count from a fixed prefix. Counting delimiters inside
 // strings is harmless here. This hint never affects syntax or array sizes.
 priv fn capacity(src: [u8]) -> u64 {
@@ -77,9 +141,28 @@ priv fn capacity(src: [u8]) -> u64 {
     std.num.min(262144u64, std.num.min(n / 2 + 1, count * n / 896 + 8))
 }
 
-@inline
+@inline(always) @overflow(wrap)
 priv fn member(s: [u8], mut i: u64, mut nodes: Vec<Token>, mut decoded: std.bytes.Bytes) fails { Error } {
     if i >= s.len() || s[i] != '"' { fail Error { at: i, reason: .Key } }
+    let start = i + 1
+    if start + 33 <= s.len() {
+        // A short unescaped ASCII name followed directly by a colon.
+        // Combine the control-byte and non-ASCII checks into one range.
+        let b = std.simd.u8x32.load(s, start)
+        let mask = ((b == '"') | (b == '\\') | ((b - 32u8) > 95u8)).bitmask()
+        let size = mask.trailing_zeros()
+        let end = start + size.to_u64()
+        if size < 32 && s[end] == '"' && s[end + 1] == ':' {
+            nodes.push(Token { tag: ASCII, size, data: start })
+            i = space(s, end + 2)
+            return
+        }
+    }
+    general_member(s, mut i, mut nodes, mut decoded)?
+}
+
+@inline(never)
+priv fn general_member(s: [u8], mut i: u64, mut nodes: Vec<Token>, mut decoded: std.bytes.Bytes) fails { Error } {
     nodes.push(string(s, mut i, mut decoded)?)
     i = space(s, i)
     if i >= s.len() || s[i] != ':' { fail Error { at: i, reason: .Colon } }
@@ -106,6 +189,7 @@ pub fn parse_prevalidated_utf8(src: [u8]) -> Document from { src } fails { Error
     if src.len() > std.u32.MAX.to_u64() { fail Error { at: 0, reason: .TooLong } }
     let nodes = Vec.with_capacity<Token>(capacity(src))
     let decoded = std.bytes.Bytes.new()
+    let records = new_records(src.len())
     let parent = ROOT
     let depth: u64 = 0
     let count: u32 = 0
@@ -113,7 +197,12 @@ pub fn parse_prevalidated_utf8(src: [u8]) -> Document from { src } fails { Error
     loop {
         if i >= src.len() { fail Error { at: i, reason: .Value } }
         let c = src[i]
-        if c == '[' || c == '{' {
+        // Limit the Python binding's template copies to shallow objects.
+        // Once the document is deeper, no open ancestor can be saved.
+        if depth >= RECORD_DEPTH { records.budget = 0 }
+        if c == '{' && records.budget > 0 && repeated(mut records, src, mut i, depth, mut nodes) {
+            // A verified record behaves like a single completed value.
+        } else if c == '[' || c == '{' {
             if depth >= MAX_DEPTH { fail Error { at: i, reason: .TooDeep } }
             let tag = if c == '[' { ARRAY } else { OBJECT }
             let index = nodes.len()
@@ -142,8 +231,12 @@ pub fn parse_prevalidated_utf8(src: [u8]) -> Document from { src } fails { Error
             }
             nodes.push(t)
 
-            if t.tag <= TRUE && parent != ROOT && nodes[parent].tag == ARRAY {
-                count += more_literals(src, mut i, mut nodes)
+            if t.tag <= FLOAT && parent != ROOT && nodes[parent].tag == ARRAY {
+                if t.tag <= TRUE {
+                    count += more_literals(src, mut i, mut nodes)
+                } else {
+                    count += more_numbers(src, mut i, mut nodes)?
+                }
             }
         }
 
@@ -167,11 +260,16 @@ pub fn parse_prevalidated_utf8(src: [u8]) -> Document from { src } fails { Error
                 fail Error { at: i, reason: if object { .ObjectEnd } else { .ArrayEnd } }
             }
             let end = nodes.len()
+            let pair = !object && count == 2 && end == parent + 3
             nodes[parent] = Token { tag: header.tag, size: count, data: end }
+            if object && records.budget > 0 { remember(mut records, i + 1, depth - 1, parent) }
             parent = header.data
             count = header.size
             depth -= 1
             i += 1
+            if pair && parent != ROOT && nodes[parent].tag == ARRAY {
+                count += more_pairs(src, mut i, mut nodes)
+            }
         }
     }
 }

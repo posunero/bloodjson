@@ -32,6 +32,16 @@ priv fn fast_utf8(s: [u8]) -> bool {
     if i == n { return true }
     while i < 3 { i += std.bytes.utf8_step(s, i) ?? return false }
     loop {
+        // Return to a wide ASCII scan after isolated non-ASCII words,
+        // but never skip the byte that must follow an incomplete lead.
+        if i + 128 < n && s[i - 1] < 128 {
+            let b = std.simd.u8x32.load(s, i) | std.simd.u8x32.load(s, i + 32)
+                | std.simd.u8x32.load(s, i + 64) | std.simd.u8x32.load(s, i + 96)
+            if (b >= 128u8).bitmask() == 0 {
+                i += 128
+                continue
+            }
+        }
         i = std.num.min(i, n - 32)
         if !valid_block(s, i) { return false }
         if i + 32 == n { return true }

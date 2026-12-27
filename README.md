@@ -6,14 +6,15 @@ the grammar, UTF-8, escapes, numbers and navigation. A small [Blood bridge](brid
 passes the finished document to a [C extension](python/native.c) that builds
 ordinary Python objects. Both interfaces use the same parser.
 
-On CPython 3.12, bloodjson decoded all 36 measured inputs faster than
-`json.loads` and `rapidjson.loads`. It beat `simdjson.loads` on 31 inputs.
-`orjson` led on all three public documents, and simdjson's lazy API was
-fastest for extracting a single field.
+On CPython 3.12.14, bloodjson 0.2.0 decoded Canada, CITM and Twitter
+with **17.2% higher throughput than orjson 3.13.0** across bytes and
+existing strings (geometric mean). Both decoders passed all 283 required
+JSONTestSuite cases. Results vary by workload.
 
-See the [simdjson, orjson and RapidJSON comparison](COMPARISON.md) and
-[broader benchmarks and conformance tests](BENCHMARKS.md) for timings,
-input descriptions and reproduction steps.
+See the [0.2.0 performance report](OPTIMIZATION.md) for the timings,
+orjson's four benchmark files, first-call costs, CPython 3.10–3.15 and
+comparisons with other decoders. The [first release comparison](COMPARISON.md)
+also covers lazy single-field access with simdjson.
 
 ## Python
 
@@ -40,7 +41,7 @@ CPU-specific build, use `BLOOD_CPU=native python -m pip install .`. Set
 
 If you already have a wheel bundle for Linux x86-64 with glibc 2.34+, install
 from its extracted directory using
-`python -m pip install --no-index --find-links ./wheels bloodjson==0.1.0`.
+`python -m pip install --no-index --find-links ./wheels bloodjson==0.2.0`.
 
 ### Decode a document
 
@@ -63,6 +64,11 @@ except bloodjson.JSONDecodeError as error:
   `with open("data.json", "rb") as f:` use `data = bloodjson.load(f)`.
 - Results use `dict`, `list`, `str`, `int`, `float`, `bool` and `None`. Later
   duplicate names replace earlier values without changing insertion order.
+- The extension can reuse up to 1,024 unescaped ASCII object names of at
+  most 64 bytes each across calls. Use `bloodjson.clear_key_cache()` to
+  drop those references, for example after processing sensitive field names.
+  Previously returned objects remain valid. The cache holds no input
+  buffers, member values or containers.
 - `JSONDecodeError` is the standard `json.JSONDecodeError`. Its `pos` is a
   zero-based character index. `lineno` and `colno` are one-based. Invalid binary
   UTF-8 raises `UnicodeDecodeError`. A Python string containing a raw surrogate
@@ -140,10 +146,15 @@ and `at` scan siblings and skip entire subtrees in one step. Prefer
   As in CPython, a valid number such as `1e999` can overflow to infinity and
   a tiny negative number can underflow to negative zero.
 - At most **1,024** nested containers and **4,294,967,295** UTF-8 input bytes
-  are allowed. Both parsing and Python conversion use iterative traversal.
-  The native document uses 16 bytes per token plus allocation slack and decoded
-  escapes. Python objects need additional space. Bound input size to your memory
-  budget when processing untrusted documents.
+  are allowed. The parser and Python builder use explicit stacks for deep
+  documents. The native document uses 16 bytes per token plus allocation
+  slack and decoded escapes. Python objects need additional space. Bound
+  input size to your memory budget when processing untrusted documents.
+- Within one call, byte-identical objects at the same depth may reuse a
+  validated subtree. Blood values still expose every member in order.
+  Python makes independent copies of all lists and dictionaries, including
+  nested ones. Only shallow records qualify for copying, with recursion
+  bounded to 16 levels. No record or document cache survives the call.
 
 ## Verification
 
@@ -154,15 +165,18 @@ blood check
 blood lint
 blood test --release
 python -X dev -m unittest discover -s tests
+python -m unittest discover -s benchmarks
 python tools/differential.py --rounds 200000 --seed 8259
+python tools/stress.py --batches 4096 --seed 31415
 ```
 
 The Python tests include an [offline JSONTestSuite snapshot](tests/data/README.md),
 all Unicode scalars and isolated UTF-16 escape units, and independently constructed
-binary64 rounding boundaries. On Linux with Clang's sanitizer runtime installed,
-`bash tools/sanitize.sh 25000` runs the Python tests and a second differential
-pass with instrumented native code. The optional comparisons and benchmark
-dependencies are documented in [BENCHMARKS.md](BENCHMARKS.md).
+binary64 rounding boundaries. The stress test checks the scaling table,
+decimal pairs, repeated records and mutations of each input family. On Linux
+with Clang's sanitizer runtime installed, `bash tools/sanitize.sh 25000`
+runs the Python tests and additional differential checks with instrumented
+native code. See [OPTIMIZATION.md](OPTIMIZATION.md) for the benchmark commands.
 
 ## License
 

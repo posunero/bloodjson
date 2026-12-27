@@ -26,3 +26,4 @@ export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
 python -c 'import bloodjson._native; print("Testing", bloodjson._native.__file__, flush=True)'
 python -m unittest discover -s tests
 python tools/differential.py --rounds "${1:-12000}" --seed 27182
+python tools/stress.py --batches 256 --seed 27182

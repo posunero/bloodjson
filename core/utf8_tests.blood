@@ -50,3 +50,23 @@ test "malformed UTF-8 after a correct multibyte prefix" {
         assert (try validate_utf8(data)).is_err()
     }
 }
+
+test "long ASCII runs between non-ASCII blocks preserve UTF-8 boundaries" {
+    let data = Vec.filled<u8>(768, ' ')
+    data[3] = 0xc2
+    data[4] = 0xa2
+    for pos in 96..608u64 {
+        data[pos] = 0xf0
+        data[pos + 1] = 0x90
+        data[pos + 2] = 0x80
+        data[pos + 3] = 0x80
+        assert fast_utf8(data)
+        for j in 0..4u64 {
+            let old = data[pos + j]
+            data[pos + j] = ' '
+            assert !fast_utf8(data)
+            data[pos + j] = old
+        }
+        for j in 0..4u64 { data[pos + j] = ' ' }
+    }
+}

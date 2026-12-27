@@ -1,4 +1,7 @@
-# bloodjson, simdjson, orjson and RapidJSON
+# bloodjson 0.1.0, simdjson, orjson and RapidJSON
+
+The [0.2.0 optimization report](OPTIMIZATION.md) reruns the full-document
+comparison after changes to number parsing, record reuse and Unicode handling.
 
 For full Python objects, **bloodjson was faster than `simdjson.loads` on
 31 of 36 cases and `rapidjson.loads` on all 36**. **orjson was faster than

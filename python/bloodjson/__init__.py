@@ -1,10 +1,10 @@
 """Decode one JSON document into ordinary Python objects."""
 from json import JSONDecodeError
 
-from ._native import loads
+from ._native import clear_key_cache, loads
 
-__version__ = "0.1.0"
-__all__ = ["loads", "load", "JSONDecodeError"]
+__version__ = "0.2.0"
+__all__ = ["loads", "load", "clear_key_cache", "JSONDecodeError"]
 
 
 def load(fp):

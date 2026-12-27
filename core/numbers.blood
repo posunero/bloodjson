@@ -9,9 +9,74 @@ priv const POW10: [f64; 19] = [
     1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18
 ]
 
-/// Capture the magnitude while recognizing the integer. More than 19
-/// digits always takes the wide path, so the wrapped result is never used.
-@inline
+// For q = -304, -288, ..., 288 store floor(10^q * 2^(63-E))
+// and E + 1023, where E = floor(log2(10^q)). A second multiplication
+// by an exact small power of ten fills the gaps between entries.
+priv const SCALES: [(u64, u64); 38] = [
+    (0x8c71dcd9ba0b4925,   13), (0x9becce62836ac577,   66),
+    (0xad1c8eab5ee43b66,  119), (0xc0314325637a1939,  172),
+    (0xd5605fcdcf32e1d6,  225), (0xece53cec4a314ebd,  278),
+    (0x8380dea93da4bc60,  332), (0x91ff83775423cc06,  385),
+    (0xa21727db38cb002f,  438), (0xb3f4e093db73a093,  491),
+    (0xc7caba6e7c5382c8,  544), (0xddd0467c64bce4a0,  597),
+    (0xf64335bcf065d37d,  650), (0x88b402f7fd75539b,  704),
+    (0x97c560ba6b0919a5,  757), (0xa87fea27a539e9a5,  810),
+    (0xbb127c53b17ec159,  863), (0xcfb11ead453994ba,  916),
+    (0xe69594bec44de15b,  969), (0x8000000000000000, 1023),
+    (0x8e1bc9bf04000000, 1076), (0x9dc5ada82b70b59d, 1129),
+    (0xaf298d050e4395d6, 1182), (0xc2781f49ffcfa6d5, 1235),
+    (0xd7e77a8f87daf7fb, 1288), (0xefb3ab16c59b14a2, 1341),
+    (0x850fadc09923329e, 1395), (0x93ba47c980e98cdf, 1448),
+    (0xa402b9c5a8d3a6e7, 1501), (0xb616a12b7fe617aa, 1554),
+    (0xca28a291859bbf93, 1607), (0xe070f78d3927556a, 1660),
+    (0xf92e0c3537826145, 1713), (0x8a5296ffe33cc92f, 1767),
+    (0x9991a6f3d6bf1765, 1820), (0xaa7eebfb9df9de8d, 1873),
+    (0xbd49d14aa79dbc82, 1926), (0xd226fc195c6a2f8c, 1979)
+]
+
+// For 0 < m < 10^19 and -304 <= q <= 288, m * 10^q is normal.
+// Compute a lower bound and defer ambiguous rounding to the full parser.
+@inline(always) @overflow(wrap)
+priv fn scaled_bits(m: u64, q: i64) -> u64 {
+    let index = (q + 304).to_u64()
+    let (base, bias) = SCALES[index >> 4]
+    let small = POW10[index & 15].to_bits()
+    let factor = (small << 11) | (1u64 << 63)
+    let product = base.mul_hi(factor)
+    let carry = product >> 63
+    let scale = product << (1 - carry)
+    let exponent = bias + (small >> 52) - 1023 + carry
+
+    let zeros = m.leading_zeros()
+    let hi = (m << zeros).mul_hi(scale)
+    let top = hi >> 63
+    // Truncating the table entry and the first product loses <2 units,
+    // normalization doubles that at most, and mul_hi loses <1 more.
+    // The true high word is in [hi, hi+5). We drop 10 or 11 low bits.
+    // If the next midpoint lies 0..4 units above hi, the interval can
+    // straddle it. Defer to the exact parser, including for ties.
+    let half = 512u64 << top
+    if ((hi - half + 4) & (2 * half - 1)) < 5 { return 0 }
+    let rounded = ((hi >> (9 + top)) + 1) >> 1
+    // Add the implicit leading bit to an exponent biased one below the
+    // target. Rounding the significand up to 2^53 carries automatically.
+    ((62 + exponent + top - zeros) << 52) + rounded
+}
+
+// Packed decimal digits, least significant byte first. Each adjacent
+// pair fits in a byte, and the combined result in the high 32 bits.
+@inline(always) @overflow(wrap)
+priv fn eight_digits(d: u64) -> u64 {
+    let pairs = (d * 10 + (d >> 8)) & 0x00ff00ff00ff00ff
+    let a = pairs & 0x000000ff000000ff
+    let b = (pairs >> 16) & 0x000000ff000000ff
+    (a * ((1000000u64 << 32) + 100) + b * ((10000u64 << 32) + 1)) >> 32
+}
+
+// Accumulate while recognizing the digits. We only use the result when
+// the integer and fractional parts together contain at most 19 digits.
+// Longer significands take the wide integer or exact decimal path.
+@inline(always) @overflow(wrap)
 priv fn number(s: [u8], mut at: u64) -> Token fails { Error } {
     let start = at
     let neg = s[start] == '-'
@@ -24,7 +89,7 @@ priv fn number(s: [u8], mut at: u64) -> Token fails { Error } {
         if i < s.len() && digit(s[i]) { fail Error { at: i, reason: .LeadingZero } }
     } else {
         while i < s.len() && digit(s[i]) {
-            magnitude = magnitude.wrapping_mul(10).wrapping_add((s[i] - '0').to_u64())
+            magnitude = magnitude * 10 + (s[i] - '0').to_u64()
             i += 1
         }
     }
@@ -33,26 +98,54 @@ priv fn number(s: [u8], mut at: u64) -> Token fails { Error } {
     if fractional {
         i += 1
         if i == s.len() || !digit(s[i]) { fail Error { at: i, reason: .Digit } }
+        if i + 8 <= s.len() {
+            // After XOR, digits are in 0..9. Adding 118 sets the top
+            // bit for 10..127. Larger bytes already have it set, and
+            // no carry is possible before the first non-digit.
+            let d = std.bytes.load_u64_le(s, i) ^ 0x3030303030303030
+            if ((d | (d + 0x7676767676767676)) & 0x8080808080808080) == 0 {
+                magnitude = magnitude * 100000000 + eight_digits(d)
+                i += 8
+            }
+        }
         while i < s.len() && digit(s[i]) {
-            magnitude = magnitude.wrapping_mul(10).wrapping_add((s[i] - '0').to_u64())
+            magnitude = magnitude * 10 + (s[i] - '0').to_u64()
             i += 1
         }
     }
     let exponent = i < s.len() && (s[i] == 'e' || s[i] == 'E')
+    // One division of exactly representable operands, one rounding.
+    if !exponent && fractional && i - first <= 20 && magnitude <= 9007199254740992 {
+        at = i
+        let x = magnitude.to_i64().to_f64() / POW10[i - point - 1]
+        let value = if neg { -x } else { x }
+        return Token { tag: FLOAT, size: 0, data: value.to_bits() }
+    }
+    let significand_end = i
+    let power = 0i64
     if exponent {
         i += 1
+        let negative_power = i < s.len() && s[i] == '-'
         if i < s.len() && (s[i] == '+' || s[i] == '-') { i += 1 }
         if i == s.len() || !digit(s[i]) { fail Error { at: i, reason: .Digit } }
-        while i < s.len() && digit(s[i]) { i += 1 }
+        while i < s.len() && digit(s[i]) {
+            // Validate every digit even after leaving the range in
+            // which a 19-digit significand could use scaled_bits.
+            if power < 10000 { power = power * 10 + (s[i] - '0').to_i64() }
+            i += 1
+        }
+        if negative_power { power = -power }
     }
     at = i
     if fractional || exponent {
-        // Clinger's fast path: one correctly rounded division of exact
-        // operands. Up to 19 digits plus the point fit without wrapping.
-        if !exponent && i - first <= 20 && magnitude <= 9007199254740992 {
-            let x = magnitude.to_i64().to_f64() / POW10[i - point - 1]
-            let value = if neg { -x } else { x }
-            return Token { tag: FLOAT, size: 0, data: value.to_bits() }
+        let places = if fractional { significand_end - point - 1 } else { 0u64 }
+        let whole = point - first
+        let q = power - places.to_i64()
+        if whole + places <= 19 && q >= -304 && q <= 288 {
+            let bits = if magnitude == 0 { 0u64 } else { scaled_bits(magnitude, q) }
+            if bits != 0 {
+                return Token { tag: FLOAT, size: 0, data: if neg { bits | std.f64.SIGN } else { bits } }
+            }
         }
         let f = std.num.parse_f64_bytes(s[start..i]) catch {
             std.Malformed { at: j } => fail Error { at: start + j, reason: .Digit }
@@ -65,4 +158,71 @@ priv fn number(s: [u8], mut at: u64) -> Token fails { Error } {
     }
     let bits = if neg { 0u64.wrapping_sub(magnitude) } else { magnitude }
     Token { tag: INT, size: 0, data: bits }
+}
+
+// Gather pairs of digits into 16-bit lanes, then multiply adjacent
+// pairs by 100 and add to reduce each half to two four-digit groups.
+@inline(always) @overflow(wrap)
+priv fn sixteen_digits(d: simd<u8, 16>) -> u64 {
+    let tens = std.simd.i16x8.from_array([
+        d.lane(0).to_i16(), d.lane(2).to_i16(), d.lane(4).to_i16(), d.lane(6).to_i16(),
+        d.lane(8).to_i16(), d.lane(10).to_i16(), d.lane(12).to_i16(), d.lane(14).to_i16()
+    ])
+    let ones = std.simd.i16x8.from_array([
+        d.lane(1).to_i16(), d.lane(3).to_i16(), d.lane(5).to_i16(), d.lane(7).to_i16(),
+        d.lane(9).to_i16(), d.lane(11).to_i16(), d.lane(13).to_i16(), d.lane(15).to_i16()
+    ])
+    let pairs = tens * 10i16 + ones
+    let groups = pairs.madd(std.simd.i16x8.from_array([100, 1, 100, 1, 100, 1, 100, 1]))
+    let halves = std.simd.i16x8.from_array([
+        groups.lane(0).to_i16(), groups.lane(1).to_i16(),
+        groups.lane(2).to_i16(), groups.lane(3).to_i16(), 0, 0, 0, 0
+    ]).madd(std.simd.i16x8.from_array([10000, 1, 10000, 1, 0, 0, 0, 0]))
+    halves.lane(0).to_u32().to_u64() * 100000000 + halves.lane(1).to_u32().to_u64()
+}
+
+priv const PAD: [u8; 32] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+// Parse a decimal prefix with 1..3 whole and 1..16 fractional digits.
+// The caller must verify the delimiter before committing the pair. On
+// any miss, including zero and ambiguous rounding, use number instead.
+@inline(always) @overflow(wrap)
+priv fn fixed_decimal(src: [u8], mut at: u64) -> u64 {
+    let start = at
+    if start + 22 > src.len() { return 0 }
+    let s = src[start..start + 22]
+    let neg = s[0] == '-'
+    let i = if neg { 1u64 } else { 0u64 }
+    let lead = s[i] - '0'
+    if lead > 9 { return 0 }
+    let w = lead.to_u64()
+    i += 1
+    if digit(s[i]) {
+        if lead == 0 { return 0 }
+        w = w * 10 + (s[i] - '0').to_u64()
+        i += 1
+        if digit(s[i]) {
+            w = w * 10 + (s[i] - '0').to_u64()
+            i += 1
+        }
+    }
+    if s[i] != '.' { return 0 }
+    i += 1
+    let b = std.simd.u8x16.load(s, i)
+    let digits = b - '0'
+    let mask = (digits > 9u8).bitmask()
+    let n = (mask | 65536).trailing_zeros().to_u64()
+    if n == 0 { return 0 }
+    let end = i + n
+    // Pad with zeros to use a single denominator for all precisions.
+    let fraction = sixteen_digits(digits & std.simd.u8x16.load(PAD, 16 - n))
+    let m = w * 10000000000000000 + fraction
+    if m == 0 { return 0 }
+    let bits = scaled_bits(m, -16)
+    if bits == 0 { return 0 }
+    at = start + end
+    if neg { bits | std.f64.SIGN } else { bits }
 }

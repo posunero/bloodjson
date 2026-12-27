@@ -17,15 +17,31 @@ from parsers import parser_version, parsers
 
 def same(x, y):
     """Include Python types, insertion order, negative zero, and all float bits."""
-    if type(x) is not type(y):
-        return False
-    if isinstance(x, float):
-        return x.hex() == y.hex()
-    if isinstance(x, list):
-        return len(x) == len(y) and all(same(a, b) for a, b in zip(x, y))
-    if isinstance(x, dict):
-        return list(x) == list(y) and all(same(x[k], y[k]) for k in x)
-    return x == y
+    # Hold one iterator per open container. A recursive generator can exceed
+    # Python's recursion limit even for inputs both decoders accept.
+    pending = [iter(((x, y),))]
+    while pending:
+        pair = next(pending[-1], None)
+        if pair is None:
+            pending.pop()
+            continue
+        a, b = pair
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, float):
+            if a.hex() != b.hex():
+                return False
+        elif isinstance(a, list):
+            if len(a) != len(b):
+                return False
+            pending.append(zip(a, b))
+        elif isinstance(a, dict):
+            if list(a) != list(b):
+                return False
+            pending.append(zip(a.values(), b.values()))
+        elif a != b:
+            return False
+    return True
 
 
 def timer_for(load, data, fresh, recursive=False):
@@ -98,6 +114,7 @@ def main():
     cli.add_argument("--cases", nargs="+")
     cli.add_argument("--data", type=Path, help="also measure all *.json in this directory")
     cli.add_argument("--cpu", type=int, help="pin to one logical CPU (Linux)")
+    cli.add_argument("--order-seed", type=int, default=8259, help="seed for shuffling decoder order")
     cli.add_argument("--output", type=Path)
     args = cli.parse_args()
     if args.repeat < 1 or args.ms <= 0:
@@ -116,7 +133,7 @@ def main():
             loaders["simdjson-reuse"] = sys.modules["simdjson"].Parser().parse
         if "rapidjson" in loaders:
             loaders["rapidjson-reuse"] = sys.modules["rapidjson"].Decoder()
-    rng = random.Random(8259)
+    rng = random.Random(args.order_seed)
     cpuinfo = Path("/proc/cpuinfo")
     model = platform.processor() or None
     if cpuinfo.is_file():
@@ -127,6 +144,7 @@ def main():
         "platform": platform.platform(),
         "processor": model,
         "hash_seed": os.environ.get("PYTHONHASHSEED", "random"),
+        "order_seed": args.order_seed,
         "json_accelerator": json.scanner.make_scanner.__module__ == "_json",
         "versions": {m: parser_version(m) for m in loaders},
         "repeat": args.repeat, "target_ms": args.ms, "cpu": args.cpu,

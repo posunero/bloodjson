@@ -13,15 +13,24 @@ typedef struct {
 
 enum {
     BJ_NULL, BJ_FALSE, BJ_TRUE, BJ_INT, BJ_BIG, BJ_FLOAT, BJ_STRING,
-    BJ_ESCAPED, BJ_SURROGATE, BJ_ARRAY, BJ_OBJECT, BJ_ASCII
+    BJ_ESCAPED, BJ_SURROGATE, BJ_ARRAY, BJ_OBJECT, BJ_ASCII,
+    BJ_REFERENCE, BJ_TEMPLATE
 };
+enum { TEMPLATE_LIMIT = 256, LOCAL_CHARS = 512 };
 _Static_assert(sizeof(Token) == 16, "incompatible Blood token layout");
+
+// Only exact immutable Python str objects live between calls. Keep the
+// memo in the extension module's state, never in a process global. Keys
+// own their bytes, so no input, token or mutable value is retained.
+enum { KEY_BITS = 10, KEY_COUNT = 1 << KEY_BITS, KEY_PROBES = 3, KEY_BYTES = 64 };
+typedef struct { PyObject *names[KEY_COUNT]; } KeyCache;
 
 typedef struct {
     const char *src;
     Py_ssize_t len;
     PyObject *result;
     PyObject *unicode_input;
+    KeyCache *cache;
 } Context;
 
 // UTF-8 is valid, so the number of leading bytes is the character count.
@@ -37,20 +46,21 @@ typedef struct {
     PyObject *original;
     size_t byte_pos;
     Py_ssize_t char_pos;
-} Strings;
+    PyObject **templates;
+} Builder;
 
 // The input to this function is already validated. Start with 4-byte
 // code units for short mixed strings, then let CPython compact once.
 // This avoids resizing the Unicode object each time a wider code point
 // follows an ASCII/Latin-1/BMP prefix.
 static PyObject *mixed_string(const uint8_t *s, size_t size) {
-    Py_UCS4 chars[128];
+    Py_UCS4 chars[LOCAL_CHARS];
     size_t used = 0;
     for (size_t i = 0; i < size;) {
         uint32_t c = s[i++];
         if (c >= 0xc0) {
             // Defensive tail guard even if the token stream is corrupted.
-            unsigned extra = 1 + (c >= 0xe0) + (c >= 0xf0);
+            unsigned extra = 1u + (c >= 0xe0) + (c >= 0xf0);
             if (size - i < extra)
                 return PyUnicode_DecodeUTF8((const char *)s, (Py_ssize_t)size, "surrogatepass");
             if (c < 0xe0) {
@@ -70,45 +80,40 @@ static PyObject *mixed_string(const uint8_t *s, size_t size) {
     return PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, chars, (Py_ssize_t)used);
 }
 
-static inline const char *string_data(const Token *t, const Strings *s) {
+static inline const char *string_data(const Token *t, const Builder *s) {
     return (t->tag == BJ_STRING || t->tag == BJ_ASCII ? s->src : s->decoded) + t->data;
 }
 
-static inline PyObject *make_string(const Token *t, Strings *s) {
+static __attribute__((noinline)) PyObject *make_unicode(const Token *t, Builder *s) {
     const char *data = string_data(t, s);
     size_t n = t->size;
-    if (t->tag == BJ_ASCII) {
-        if (n == 1) return PyUnicode_FromOrdinal((uint8_t)data[0]);
-        PyObject *out = PyUnicode_New((Py_ssize_t)n, 127);
-        if (out && n) memcpy(PyUnicode_1BYTE_DATA(out), data, n);
-        return out;
-    }
     // For long unescaped Unicode strings, slice the original Python
     // text. A monotonic cursor avoids rescanning previously visited bytes.
-    // Object keys can be visited out of order, in which case decode below.
-    if (t->tag == BJ_STRING && n >= 24 && s->original && t->data >= s->byte_pos) {
+    // Only scan a gap up to the length of the substring. Sparse and
+    // out-of-order Unicode fields are cheaper to decode directly.
+    if (t->tag == BJ_STRING && n >= 24 && s->original &&
+        t->data >= s->byte_pos && t->data - s->byte_pos <= n) {
         Py_ssize_t start = s->char_pos + char_count(s->src + s->byte_pos, t->data - s->byte_pos);
         s->byte_pos = t->data + n;
         s->char_pos = start + char_count(data, n);
         return PyUnicode_Substring(s->original, start, s->char_pos);
     }
-    if (n <= 128)
+    if (n <= LOCAL_CHARS)
         return mixed_string((const uint8_t *)data, n);
     return PyUnicode_DecodeUTF8(data, (Py_ssize_t)n, t->tag == BJ_SURROGATE ? "surrogatepass" : NULL);
 }
 
-// One bounded key memo per document. Slots own their str even if a
-// duplicate object member subsequently discards an entire nested dict.
-typedef struct {
-    PyObject *key;
-    const char *p;
-    uint32_t length;
-} Key;
-
-typedef struct {
-    uint64_t used[4];
-    Key slots[256];
-} Keys;
+static inline __attribute__((always_inline)) PyObject *make_string(const Token *t, Builder *s) {
+    if (t->tag == BJ_ASCII) {
+        const char *data = s->src + t->data;
+        size_t n = t->size;
+        if (n == 1) return PyUnicode_FromOrdinal((uint8_t)data[0]);
+        PyObject *out = PyUnicode_New((Py_ssize_t)n, 127);
+        if (out && n) memcpy(PyUnicode_1BYTE_DATA(out), data, n);
+        return out;
+    }
+    return make_unicode(t, s);
+}
 
 static inline unsigned key_slot(const char *s, uint32_t n) {
     uint32_t h;
@@ -121,40 +126,55 @@ static inline unsigned key_slot(const char *s, uint32_t n) {
         h = n;
         for (uint32_t i = 0; i < n; ++i) h = h * 257u + (uint8_t)s[i];
     }
-    return (h * 2654435761u) >> 24;
+    return (h * 2654435761u) >> (32 - KEY_BITS);
 }
 
-static inline PyObject *member_name(Keys *cache, const Token *t, Strings *strings) {
-    const char *s = string_data(t, strings);
+// Only short, unescaped ASCII names reach this function. Hash collisions
+// require a full byte comparison. Replace the last candidate on a miss.
+// Return a strong reference even if another call later evicts the slot.
+static inline PyObject *member_name(KeyCache *cache, const Token *t, Builder *builder) {
+    const char *s = builder->src + t->data;
     unsigned first = key_slot(s, t->size);
-    // Bound the work on collisions. The full byte comparison is essential:
-    // different names can have identical prefixes, suffixes and lengths.
-    for (unsigned probe = 0; probe < 4; ++probe) {
-        unsigned i = (first + probe) & 255;
-        uint64_t bit = UINT64_C(1) << (i & 63);
-        uint64_t *used = &cache->used[i >> 6];
-        Key *slot = &cache->slots[i];
-        if (*used & bit) {
-            if (slot->length == t->size && memcmp(slot->p, s, t->size) == 0)
-                return slot->key;
-            if (probe < 3) continue;
-            Py_DECREF(slot->key);
-            *used &= ~bit;
+    for (unsigned probe = 0; probe < KEY_PROBES; ++probe) {
+        unsigned i = (first + probe) & (KEY_COUNT - 1);
+        PyObject *key = cache->names[i];
+        if (key != NULL) {
+            if (PyUnicode_GET_LENGTH(key) == t->size &&
+                memcmp(PyUnicode_1BYTE_DATA(key), s, t->size) == 0)
+                return Py_NewRef(key);
+            if (probe + 1 < KEY_PROBES) continue;
         }
-        PyObject *obj = make_string(t, strings);
-        if (obj == NULL) return NULL;
-        *used |= bit;
-        *slot = (Key){obj, s, t->size};
-        return obj;
+        PyObject *obj = make_string(t, builder);
+        if (!obj) return NULL;
+        cache->names[i] = obj;
+        Py_XDECREF(key);
+        return Py_NewRef(obj);
     }
     Py_UNREACHABLE();
 }
 
-static void clear_keys(Keys *cache) {
-    for (unsigned group = 0; group < 4; ++group) {
-        for (uint64_t bits = cache->used[group]; bits; bits &= bits - 1)
-            Py_DECREF(cache->slots[group * 64 + (unsigned)__builtin_ctzll(bits)].key);
+static int visit_keys(PyObject *module, visitproc visit, void *arg) {
+    KeyCache *cache = PyModule_GetState(module);
+    if (cache) {
+        for (unsigned i = 0; i < KEY_COUNT; ++i) Py_VISIT(cache->names[i]);
     }
+    return 0;
+}
+
+static int clear_names(PyObject *module) {
+    KeyCache *cache = PyModule_GetState(module);
+    if (cache) {
+        for (unsigned i = 0; i < KEY_COUNT; ++i) Py_CLEAR(cache->names[i]);
+    }
+    return 0;
+}
+
+static void module_free(void *mod) { clear_names(mod); }
+
+static PyObject *clear_key_cache(PyObject *module, PyObject *unused) {
+    (void)unused;
+    clear_names(module);
+    Py_RETURN_NONE;
 }
 
 static PyObject *big_integer(const char *src, const Token *t) {
@@ -167,21 +187,74 @@ static PyObject *big_integer(const char *src, const Token *t) {
     return value;
 }
 
+// Only byte-identical records can reach this path. Share their immutable
+// leaves, but recursively copy every mutable value. The Blood parser stops
+// learning and matching templates at depth 16. Deep JSON still takes the
+// nonrecursive path below.
+static PyObject *copy_record(PyObject *src) {
+    if (PyList_CheckExact(src)) {
+        Py_ssize_t n = PyList_GET_SIZE(src);
+        PyObject *out = PyList_New(n);
+        if (out == NULL) return NULL;
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            PyObject *value = PyList_GET_ITEM(src, i);
+            PyObject *item = PyList_CheckExact(value) || PyDict_CheckExact(value)
+                           ? copy_record(value) : Py_NewRef(value);
+            if (!item) {
+                Py_DECREF(out);
+                return NULL;
+            }
+            PyList_SET_ITEM(out, i, item);
+        }
+        return out;
+    }
+    PyObject *out = PyDict_Copy(src);
+    if (out == NULL) return NULL;
+    Py_ssize_t pos = 0;
+    PyObject *key, *value;
+    while (PyDict_Next(src, &pos, &key, &value)) {
+        if (!PyList_CheckExact(value) && !PyDict_CheckExact(value)) continue;
+        PyObject *child = copy_record(value);
+        if (!child || PyDict_SetItem(out, key, child) < 0) {
+            Py_XDECREF(child);
+            Py_DECREF(out);
+            return NULL;
+        }
+        Py_DECREF(child);
+    }
+    return out;
+}
+
+static void clear_templates(Builder *builder) {
+    if (builder->templates) {
+        for (int i = 0; i < TEMPLATE_LIMIT; ++i) Py_XDECREF(builder->templates[i]);
+        PyMem_Free(builder->templates);
+    }
+}
+
+static inline PyObject *float_value(const Token *t) {
+    double value;
+    memcpy(&value, &t->data, sizeof(value));
+    return PyFloat_FromDouble(value);
+}
+
 static inline __attribute__((always_inline))
-PyObject *scalar(const Token *t, Strings *strings) {
+PyObject *scalar(const Token *t, Builder *builder) {
     static PyObject *const literals[] = {Py_None, Py_False, Py_True};
     if (t->tag <= BJ_TRUE) return Py_NewRef(literals[t->tag]);
     switch (t->tag) {
         case BJ_INT: return PyLong_FromLongLong((int64_t)t->data);
-        case BJ_BIG: return big_integer(strings->src, t);
-        case BJ_FLOAT: {
-            double value;
-            memcpy(&value, &t->data, sizeof(value));
-            return PyFloat_FromDouble(value);
-        }
+        case BJ_BIG: return big_integer(builder->src, t);
+        case BJ_FLOAT: return float_value(t);
         case BJ_ARRAY: return PyList_New(0);  // empty child in a flat array
         case BJ_OBJECT: return PyDict_New();
-        default: return make_string(t, strings);
+        case BJ_REFERENCE:
+            if (!builder->templates || t->size >= TEMPLATE_LIMIT || !builder->templates[t->size]) {
+                PyErr_SetString(PyExc_SystemError, "missing Blood record template");
+                return NULL;
+            }
+            return copy_record(builder->templates[t->size]);
+        default: return make_string(t, builder);
     }
 }
 
@@ -197,10 +270,8 @@ int32_t bj_build(uint64_t handle, const Token *nodes, size_t count,
                  const uint8_t *text, size_t text_len) {
     (void)text_len;
     Context *ctx = (Context *)(uintptr_t)handle;
-    Strings strings = {ctx->src, (const char *)text, ctx->unicode_input, 0, 0};
+    Builder builder = {ctx->src, (const char *)text, ctx->unicode_input, 0, 0, NULL};
     const Token *p = nodes;
-    Keys keys;
-    memset(keys.used, 0, sizeof(keys.used));
     Frame local[32];
     Frame *stack = local;
     size_t depth = 0, capacity = 32;
@@ -208,7 +279,7 @@ int32_t bj_build(uint64_t handle, const Token *nodes, size_t count,
 
     while (p < nodes + count) {
         const Token *t = p++;
-        if (t->tag == BJ_ARRAY || t->tag == BJ_OBJECT) {
+        if (t->tag == BJ_ARRAY || t->tag == BJ_OBJECT || t->tag >= BJ_TEMPLATE) {
             if (t->tag == BJ_ARRAY) {
                 value = PyList_New(t->size);
             } else {
@@ -221,11 +292,41 @@ int32_t bj_build(uint64_t handle, const Token *nodes, size_t count,
 #endif
             }
             if (value == NULL) goto fail;
-            // When the span is exactly one token per item there are no
-            // nonempty subtrees. Fill the exact-sized list in one tight loop.
-            if (t->tag == BJ_ARRAY && t->data == (size_t)(p - nodes) + t->size) {
+            if (t->tag >= BJ_TEMPLATE) {
+                // The template must survive even if a duplicate key later
+                // discards the subtree containing its first occurrence.
+                if (t->tag - BJ_TEMPLATE >= TEMPLATE_LIMIT) {
+                    Py_DECREF(value);
+                    PyErr_SetString(PyExc_SystemError, "invalid Blood record slot");
+                    goto fail;
+                }
+                if (!builder.templates) {
+                    builder.templates = PyMem_Calloc(TEMPLATE_LIMIT, sizeof(PyObject *));
+                    if (!builder.templates) {
+                        Py_DECREF(value);
+                        PyErr_NoMemory();
+                        goto fail;
+                    }
+                }
+                builder.templates[t->tag - BJ_TEMPLATE] = Py_NewRef(value);
+            }
+            // Skip scalar dispatch for a pair of floats. Other arrays
+            // with one token per element can also bypass the frame stack.
+            if (t->tag == BJ_ARRAY && t->size == 2 &&
+                p[0].tag == BJ_FLOAT && p[1].tag == BJ_FLOAT) {
+                PyObject *x = float_value(p);
+                PyObject *y = x ? float_value(p + 1) : NULL;
+                if (y == NULL) {
+                    Py_XDECREF(x);
+                    Py_DECREF(value);
+                    goto fail;
+                }
+                PyList_SET_ITEM(value, 0, x);
+                PyList_SET_ITEM(value, 1, y);
+                p += 2;
+            } else if (t->tag == BJ_ARRAY && t->data == (size_t)(p - nodes) + t->size) {
                 for (uint32_t i = 0; i < t->size; ++i) {
-                    PyObject *item = scalar(p++, &strings);
+                    PyObject *item = scalar(p++, &builder);
                     if (item == NULL) {
                         Py_DECREF(value);
                         goto fail;
@@ -245,19 +346,19 @@ int32_t bj_build(uint64_t handle, const Token *nodes, size_t count,
                     if (stack != local) PyMem_Free(stack);
                     stack = larger;
                 }
-                const Token *key = t->tag == BJ_OBJECT ? p++ : NULL;
+                const Token *key = t->tag != BJ_ARRAY ? p++ : NULL;
                 stack[depth++] = (Frame){value, key, 0, t->size};
                 continue;
             }
         } else {
-            value = scalar(t, &strings);
+            value = scalar(t, &builder);
             if (value == NULL) goto fail;
         }
 
         for (;;) {
             if (depth == 0) {
                 if (stack != local) PyMem_Free(stack);
-                clear_keys(&keys);
+                clear_templates(&builder);
                 ctx->result = value;
                 return 1;
             }
@@ -265,13 +366,13 @@ int32_t bj_build(uint64_t handle, const Token *nodes, size_t count,
             if (parent->key == NULL) {
                 PyList_SET_ITEM(parent->container, parent->used, value);
             } else {
-                // Cache names across related objects, skip one-off root keys
-                // and large dictionaries that churn through the entire memo.
-                int memoize = depth > 1 && parent->count <= 64;
-                PyObject *key = memoize ? member_name(&keys, parent->key, &strings)
-                                        : make_string(parent->key, &strings);
+                // Large objects often have one-off names that churn through the memo.
+                int memoize = parent->count <= 64 && parent->key->tag == BJ_ASCII &&
+                              parent->key->size <= KEY_BYTES && ctx->cache;
+                PyObject *key = memoize ? member_name(ctx->cache, parent->key, &builder)
+                                        : make_string(parent->key, &builder);
                 int rc = key ? PyDict_SetItem(parent->container, key, value) : -1;
-                if (!memoize) Py_XDECREF(key);
+                Py_XDECREF(key);
                 Py_DECREF(value);
                 if (rc < 0) goto fail;
             }
@@ -285,7 +386,7 @@ int32_t bj_build(uint64_t handle, const Token *nodes, size_t count,
     }
     PyErr_SetString(PyExc_SystemError, "incomplete Blood token stream");
 fail:
-    clear_keys(&keys);
+    clear_templates(&builder);
     while (depth != 0) Py_DECREF(stack[--depth].container);
     if (stack != local) PyMem_Free(stack);
     return -1;
@@ -316,8 +417,7 @@ int32_t bj_error(uint64_t handle, uint64_t at, const uint8_t *msg, size_t size) 
 }
 
 static PyObject *loads(PyObject *module, PyObject *obj) {
-    (void)module;
-    Context ctx = {0};
+    Context ctx = {.cache = PyModule_GetState(module)};
     PyObject *snapshot = NULL;
     if (PyUnicode_Check(obj)) {
         ctx.unicode_input = obj;
@@ -362,13 +462,18 @@ static PyObject *loads(PyObject *module, PyObject *obj) {
 
 static PyMethodDef methods[] = {
     {"loads", loads, METH_O, "loads(data, /)\n--\n\nDecode JSON from str or a UTF-8 buffer."},
+    {"clear_key_cache", clear_key_cache, METH_NOARGS,
+     "clear_key_cache()\n--\n\nRelease cached ASCII object names in this interpreter."},
     {NULL, NULL, 0, NULL}
 };
 
 static struct PyModuleDef module = {
     PyModuleDef_HEAD_INIT,
     .m_name = "bloodjson._native",
-    .m_size = 0,
+    .m_size = sizeof(KeyCache),
+    .m_traverse = visit_keys,
+    .m_clear = clear_names,
+    .m_free = module_free,
     .m_methods = methods,
 };
 

@@ -1,0 +1,134 @@
+namespace bloodjson
+
+test "short keys stop on every control byte and honor whitespace before a colon" {
+    for n in 0..34u64 {
+        let input = std.bytes.Bytes.new()
+        input.push_str("{\"")
+        for _ in 0..n { input.push_byte('k') }
+        let split = input.len()
+        input.push_str("x\" \r\n\t: 0}")
+        for _ in 0..64u64 { input.push_byte(' ') }
+        let data = input.view_of().to_vec()
+        assert (try parse(data)).is_ok()
+        for c in 0..32u64 {
+            data[split] = c.to_u8()
+            let .Err(e) = try parse(data) else { assert false; return }
+            assert e.at == split
+            assert e.reason == .Control
+        }
+    }
+}
+
+test "indentation skipping never swallows an invalid separator" {
+    let data = Vec.filled<u8>(300, ' ')
+    data[0] = '['
+    data[1] = '\n'
+    data[298] = '0'
+    data[299] = ']'
+    assert (try parse(data)).is_ok()
+    for pos in 2..298u64 {
+        data[pos] = 0x0b
+        let .Err(e) = try parse(data) else { assert false; return }
+        assert e.at == pos
+        data[pos] = ' '
+    }
+}
+
+test "packed digit groups require all eight digits" {
+    let digits: [u8] = "1.123456789"
+    let input = digits.to_vec()
+    for pos in 2..10u64 {
+        let old = input[pos]
+        for c in 0..128u64 {
+            input[pos] = c.to_u8()
+            let exponent = pos > 2 && (input[pos] == 'e' || input[pos] == 'E')
+            assert (try parse(input)).is_ok() == (digit(input[pos]) || exponent)
+        }
+        input[pos] = old
+    }
+}
+
+test "numeric runs preserve integer types, signed zero and exact rounding" {
+    let data = "[0,-0,-0.0,9007199254740993.0,9007199254740995.0,1e-304,1e288,0.5e-323,3.141592653589793,null]"
+    let doc = parse(data)?
+    let values = doc.root().children()
+    for _ in 0..2u64 {
+        let .Some(v) = values.next() else { assert false; return }
+        assert v.kind() == .Integer
+        assert v.as_i64() == .Some(0)
+    }
+    for text in ["-0.0", "9007199254740993.0", "9007199254740995.0", "1e-304",
+                 "1e288", "0.5e-323", "3.141592653589793"] {
+        let .Some(v) = values.next() else { assert false; return }
+        let .Some(f) = v.as_f64() else { assert false; return }
+        assert v.kind() == .Float
+        assert f.to_bits() == std.num.parse_f64_bytes(text)?.to_bits()
+    }
+    let .Some(last) = values.next() else { assert false; return }
+    assert last.kind() == .Null
+    assert values.next().is_none()
+}
+
+test "compact pairs stop before a different value and keep exact sibling indices" {
+    let doc = parse("[[1,2],[-45.123456789,67.3333333333333333],[0.3,9.1e2],[],false,1234567890]")?
+    let root = doc.root()
+    assert root.len() == .Some(6)
+    let .Some(p) = root.at(1) else { assert false; return }
+    let .Some(x) = p.at(0) else { assert false; return }
+    let .Some(y) = p.at(1) else { assert false; return }
+    assert x.as_f64() == .Some(-45.123456789)
+    assert y.as_f64() == .Some(67.3333333333333333)
+    let .Some(q) = root.at(2) else { assert false; return }
+    let .Some(z) = q.at(1) else { assert false; return }
+    assert z.as_f64() == .Some(910.0)
+    let .Some(flag) = root.at(4) else { assert false; return }
+    assert flag.as_bool() == .Some(false)
+    for bad in ["01.12345678", "1.25e+", "00.0", ".9", "1.2345678901234567x"] {
+        let raw = "[[1,2],[1.123456789,$bad],[1.123456789,2.987654321]]"
+        assert (try parse(raw)).is_err()
+    }
+}
+
+test "repeated records resolve in lookups and iteration, preserving duplicates" {
+    let record = r#"{"k":1,"nested":[false,{"text":"\u00e9","id":18446744073709551615}],"\u006b":2}"#
+    let data = std.bytes.Bytes.new()
+    data.push_str("{\"x\":")
+    data.push_str(record)
+    data.push_str(",\"y\":")
+    data.push_str(record)
+    data.push_str(",\"z\":[")
+    for _ in 0..32u64 {
+        data.push_str(record)
+        data.push_byte(',')
+    }
+    data.push_str("null]}")
+    let doc = parse(data)?
+    let references = 0u64
+    for t in doc.tokens() {
+        if t.tag == REFERENCE { references += 1 }
+    }
+    assert references >= 32
+    let root = doc.root()
+    let .Some(y) = root.get("y") else { assert false; return }
+    assert y.kind() == .Object
+    assert y.len() == .Some(3)
+    let .Some(nested) = y.get("nested") else { assert false; return }
+    let .Some(item) = nested.at(1) else { assert false; return }
+    let .Some(id) = item.get("id") else { assert false; return }
+    assert id.as_u64() == .Some(std.u64.MAX)
+    let .Some(text) = item.get("text") else { assert false; return }
+    assert text.as_str() == .Some("é")
+    let .Some(z) = root.get("z") else { assert false; return }
+    let it = z.children()
+    for i in 0..32u64 {
+        let .Some(row) = it.next() else { assert false; return }
+        let .Some(by_index) = z.at(i) else { assert false; return }
+        assert row.kind() == .Object
+        assert by_index.len() == .Some(3)
+        let .Some(k) = row.get("k") else { assert false; return }
+        assert k.as_i64() == .Some(2)
+    }
+    let .Some(last) = it.next() else { assert false; return }
+    assert last.kind() == .Null
+    assert it.next().is_none()
+}

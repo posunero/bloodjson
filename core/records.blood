@@ -1,0 +1,108 @@
+namespace bloodjson
+
+// Within a document, identical objects can point back to an already
+// validated subtree. Keep two candidates per bucket. Only a complete
+// byte comparison at the same depth can authorize reuse.
+priv const RECORD_DEPTH: u64 = 16
+priv const RECORD_SLOTS: u32 = 256
+
+@derive(Copy)
+priv struct Record { start: u32, length: u32, node: u32, depth: u32 }
+
+@derive(Copy)
+priv struct Opening { start: u32, bucket: u32 }
+
+priv struct Records {
+    slots: Vec<Record>
+    open: [Opening; 16]
+    budget: u64
+    used: u32
+}
+
+priv fn new_records(n: u64) -> Records {
+    let empty = Opening { start: 0, bucket: 0 }
+    Records {
+        slots: Vec.new<Record>(), open: [empty; 16], used: 0,
+        budget: if n >= 2048 { 2 * n } else { 0 }
+    }
+}
+
+// This fingerprint only chooses which two records to try. Incoming
+// objects can have arbitrarily long common prefixes or collisions.
+@inline(always)
+priv fn bucket(prefix: [u8]) -> u64 {
+    let bits: u64 = 0
+    for j in 0..8u64 { bits ^= std.bytes.load_u64_le(prefix, j * 8) }
+    (bits.wrapping_mul(0x9e3779b97f4a7c15) >> 56) & 254
+}
+
+@inline(always)
+priv fn equal_record(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n >= 64 && n <= 128 && b.len() == n {
+        // The first and last 64 bytes cover both slices, possibly with
+        // overlap. Include every byte of punctuation and whitespace.
+        let d = (std.simd.u8x32.load(a, 0) ^ std.simd.u8x32.load(b, 0))
+            | (std.simd.u8x32.load(a, 32) ^ std.simd.u8x32.load(b, 32))
+            | (std.simd.u8x32.load(a, n - 64) ^ std.simd.u8x32.load(b, n - 64))
+            | (std.simd.u8x32.load(a, n - 32) ^ std.simd.u8x32.load(b, n - 32))
+        return (d != 0u8).bitmask() == 0
+    }
+    std.bytes.eq(a, b)
+}
+
+@inline(never)
+priv fn repeated(mut r: Records, s: [u8], mut i: u64, depth: u64, mut nodes: Vec<Token>) -> bool {
+    if i + 64 > s.len() {
+        r.open[depth] = Opening { start: i.to_u32(), bucket: 0 }
+        return false
+    }
+    if r.slots.len() == 0 {
+        let empty = Record { start: 0, length: 0, node: 0, depth: 0 }
+        r.slots = Vec.filled<Record>(RECORD_SLOTS.to_u64(), empty)
+    }
+    let slot = bucket(s[i..i + 64])
+    r.open[depth] = Opening { start: i.to_u32(), bucket: slot.to_u32() }
+    for k in slot..slot + 2 {
+        let saved = r.slots[k]
+        let n = saved.length.to_u64()
+        let start = saved.start.to_u64()
+        if n < 64 || saved.depth.to_u64() != depth || n > r.budget || i + n > s.len() { continue }
+        if s[i + n - 1] != '}' { continue }
+        if !equal_record(s[start..start + n], s[i..i + n]) {
+            // Successful comparisons consume input. Cap failed comparisons
+            // as well, so adversarial mismatches still cost O(input length).
+            r.budget -= n
+            continue
+        }
+        // Assign a stable template number on the first actual match. An
+        // evicted candidate never invalidates an earlier reference.
+        let index = saved.node.to_u64()
+        let header = nodes[index]
+        let tag = header.tag
+        if tag == OBJECT {
+            if r.used == RECORD_SLOTS { return false }
+            tag = TEMPLATE + r.used
+            r.used += 1
+            nodes[index] = Token { tag, ..header }
+        }
+        nodes.push(Token { tag: REFERENCE, size: tag - TEMPLATE, data: index })
+        i += n
+        return true
+    }
+    false
+}
+
+// Only closed, nonempty objects are candidates. Cap the byte span so
+// the Python binding also bounds the size of retained templates.
+@inline(always)
+priv fn remember(mut r: Records, end: u64, depth: u64, node: u64) {
+    let opened = r.open[depth]
+    let n = end - opened.start.to_u64()
+    if n < 64 || n > 16384 { return }
+    let slot = opened.bucket.to_u64()
+    r.slots[slot + 1] = r.slots[slot]
+    r.slots[slot] = Record {
+        start: opened.start, length: n.to_u32(), node: node.to_u32(), depth: depth.to_u32()
+    }
+}

@@ -1,4 +1,6 @@
-# bloodjson performance and conformance
+# bloodjson 0.1.0 performance and conformance
+
+For the latest release, see the [0.2.0 optimization report](OPTIMIZATION.md).
 
 This report covers the first seven-decoder run and the optimization work.
 The [follow-up comparison](COMPARISON.md) adds pysimdjson, reused decoders

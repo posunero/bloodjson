@@ -19,6 +19,12 @@ priv const SURROGATE: u32 = 8
 priv const ARRAY: u32 = 9
 priv const OBJECT: u32 = 10
 priv const ASCII: u32 = 11
+// REFERENCE points backward to the first equivalent object. TEMPLATE + k
+// is an ordinary object header also saved in slot k by the Python binding.
+priv const REFERENCE: u32 = 12
+priv const TEMPLATE: u32 = 13
+
+priv fn is_object(tag: u32) -> bool { tag == OBJECT || tag >= TEMPLATE }
 
 /// A parsed document borrows the input. Only escaped strings need scratch storage.
 pub struct Document {
@@ -54,7 +60,7 @@ pub fn Value.kind(v: Value) -> Kind {
         INT | BIG => .Integer,
         FLOAT => .Float,
         ARRAY => .Array,
-        OBJECT => .Object,
+        tag if is_object(tag) => .Object,
         _ => .String
     }
 }
@@ -117,11 +123,18 @@ pub fn Value.as_str(v: Value) -> Option<str> {
 
 pub fn Value.len(v: Value) -> Option<u64> {
     let t = v.nodes[v.i]
-    if t.tag == ARRAY || t.tag == OBJECT { .Some(t.size.to_u64()) } else { .None }
+    if t.tag == ARRAY || is_object(t.tag) { .Some(t.size.to_u64()) } else { .None }
 }
 
 priv fn sibling(t: Token, i: u64) -> u64 {
-    if t.tag == ARRAY || t.tag == OBJECT { t.data } else { i + 1 }
+    if t.tag == ARRAY || is_object(t.tag) { t.data } else { i + 1 }
+}
+
+// The cursor advances in wire order, but the value it yields can refer
+// to a previously validated subtree. References never chain.
+priv fn value_at(v: Value, i: u64) -> Value {
+    let t = v.nodes[i]
+    Value { i: if t.tag == REFERENCE { t.data } else { i }, ..v }
 }
 
 /// Iterates an array, or alternating keys and values in an object, in wire order.
@@ -140,7 +153,7 @@ pub fn Children.next(mut it: Children) -> Option<Value> {
     if it.cursor.i >= it.end { return .None }
     let item = it.cursor
     it.cursor.i = sibling(item.nodes[item.i], item.i)
-    .Some(item)
+    .Some(value_at(item, item.i))
 }
 
 pub fn Value.at(v: Value, index: u64) -> Option<Value> {
@@ -148,12 +161,12 @@ pub fn Value.at(v: Value, index: u64) -> Option<Value> {
     if t.tag != ARRAY || index >= t.size.to_u64() { return .None }
     let i = v.i + 1
     for _ in 0..index { i = sibling(v.nodes[i], i) }
-    .Some(Value { i, ..v })
+    .Some(value_at(v, i))
 }
 
 /// Like Python dictionaries, lookup returns the last value of a duplicate key.
 pub fn Value.get(v: Value, key: [u8]) -> Option<Value> from { v } {
-    if v.nodes[v.i].tag != OBJECT { return .None }
+    if !is_object(v.nodes[v.i].tag) { return .None }
     let end = v.nodes[v.i].data
     let i = v.i + 1
     let found = end
@@ -163,5 +176,5 @@ pub fn Value.get(v: Value, key: [u8]) -> Option<Value> from { v } {
         if std.bytes.cmp(name.string_bytes()?, key) == .Equal { found = i }
         i = sibling(v.nodes[i], i)
     }
-    if found == end { .None } else { .Some(Value { i: found, ..v }) }
+    if found == end { .None } else { .Some(value_at(v, found)) }
 }
