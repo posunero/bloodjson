@@ -5,5 +5,6 @@ recursive-include example *.blood
 include python/native.c
 recursive-include tests *.py *.zip *.txt *.md
 recursive-include benchmarks *.py *.txt *.json *.zip
+recursive-include benchmarks/round4 *.sha *.md
 recursive-include tools *.py *.sh
 recursive-include licenses *

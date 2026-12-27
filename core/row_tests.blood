@@ -1,0 +1,70 @@
+namespace bloodjson
+
+test "row keys share spellings while values retain their own tokens" {
+    let data = r#"[{"a":1,"b":2},{"a":3,"b":4},{"a":-0.0,"b":18446744073709551615},{"a":"x","b":[{"y":"\u00e9"}]},{"a":[],"b":{}},false]"#
+    let doc = parse(data)?
+    assert doc.has_wide_integers()
+    let rows = doc.root()
+    assert rows.len() == .Some(6)
+    let .Some(second) = rows.at(1) else { assert false; return }
+    let .Some(third) = rows.at(2) else { assert false; return }
+    let tokens = doc.tokens()
+    assert tokens[third.token_index()].tag == ROW
+    assert tokens[third.token_index() + 1].data == tokens[second.token_index() + 1].data
+    let it = third.children()
+    let .Some(a) = it.next() else { assert false; return }
+    let .Some(x) = it.next() else { assert false; return }
+    let .Some(b) = it.next() else { assert false; return }
+    let .Some(y) = it.next() else { assert false; return }
+    assert it.next().is_none()
+    assert a.as_str() == .Some("a")
+    assert b.as_str() == .Some("b")
+    let .Some(number) = x.as_f64() else { assert false; return }
+    assert number.to_bits() == std.f64.SIGN
+    assert y.as_u64() == .Some(std.u64.MAX)
+    let .Some(fourth) = rows.at(3) else { assert false; return }
+    assert tokens[fourth.token_index()].tag == NESTED_ROW
+    let .Some(array) = fourth.get("b") else { assert false; return }
+    let .Some(nested) = array.at(0) else { assert false; return }
+    let .Some(text) = nested.get("y") else { assert false; return }
+    assert text.as_str() == .Some("é")
+    let .Some(fifth) = rows.at(4) else { assert false; return }
+    assert tokens[fifth.token_index()].tag == NESTED_ROW
+    let .Some(last) = rows.at(5) else { assert false; return }
+    assert last.as_bool() == .Some(false)
+}
+
+test "named rows, empty keys and duplicate keys preserve wire order" {
+    let data = r#"{"one":{"" : 1, "" : 2},"two":{"" : 3, "" : 4},"三":{"" : 5, "" : 6},"end":0}"#
+    let doc = parse(data)?
+    let .Some(row) = doc.root().get("三") else { assert false; return }
+    assert doc.tokens()[row.token_index()].tag == ROW
+    assert row.kind() == .Object
+    assert row.len() == .Some(2)
+    let .Some(last) = row.get("") else { assert false; return }
+    assert last.as_i64() == .Some(6)
+    let .Some(end) = doc.root().get("end") else { assert false; return }
+    assert end.as_i64() == .Some(0)
+}
+
+test "layout mismatch rolls back escapes and resumes ordinary parsing" {
+    let data = r#"[{"a":1,"b":2},{"a":3,"b":4},{"a":"\u0041","b":[[["\u0042"]]]},{"a":"\u0043","z":7}]"#
+    let doc = parse(data)?
+    assert std.bytes.eq(doc.strings(), "ABC")
+    let .Some(third) = doc.root().at(2) else { assert false; return }
+    assert doc.tokens()[third.token_index()].tag == OBJECT
+    let .Some(fourth) = doc.root().at(3) else { assert false; return }
+    let .Some(z) = fourth.get("z") else { assert false; return }
+    assert z.as_i64() == .Some(7)
+}
+
+test "every field span and every value byte participates in validation" {
+    let src: [u8] = r#"[{"":1,"123456789012":2,"longer_than_sixteen":3},{"":4,"123456789012":5,"longer_than_sixteen":6},{"":7,"123456789012":8,"longer_than_sixteen":[{"x":"abc"}]}]"#
+    let data = src.to_vec()
+    for i in 0..data.len() {
+        let byte = data[i]
+        data[i] = 0
+        assert (try parse(data)).is_err()
+        data[i] = byte
+    }
+}

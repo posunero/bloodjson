@@ -20,12 +20,16 @@ priv const ARRAY: u32 = 9
 priv const OBJECT: u32 = 10
 priv const ASCII: u32 = 11
 priv const ESC_ASCII: u32 = 12
-// REFERENCE points backward to the first equivalent object. TEMPLATE + k
-// is an ordinary object header also saved in slot k by the Python binding.
+// REFERENCE points backward to the first equivalent object. ROW and
+// NESTED_ROW are ordinary objects whose keys have been matched byte for
+// byte to an earlier sibling. Their key tokens refer to that spelling.
+// TEMPLATE + k is an object also saved in slot k by the Python binding.
 priv const REFERENCE: u32 = 13
-priv const TEMPLATE: u32 = 14
+priv const ROW: u32 = 14
+priv const NESTED_ROW: u32 = 15
+priv const TEMPLATE: u32 = 16
 
-priv fn is_object(tag: u32) -> bool { tag == OBJECT || tag >= TEMPLATE }
+priv fn is_object(tag: u32) -> bool { tag == OBJECT || tag >= ROW }
 
 /// A parsed document borrows the input. Only escaped strings need scratch storage.
 pub struct Document {

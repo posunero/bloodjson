@@ -1,0 +1,376 @@
+{
+  "vega": {
+    "repository": "vega/vega-datasets",
+    "revision": "26a83be04c055de257b9807d189a8ee409a14935",
+    "directory": "data",
+    "files": {
+      "annual-precip.json": [
+        266265,
+        "719e73406cfc08f16dda651513ae1113edd75845"
+      ],
+      "anscombe.json": [
+        1703,
+        "11ae97090b6263bdf0c8661156a44a5b782e0787"
+      ],
+      "barley.json": [
+        8487,
+        "8dc50de2509b6e197ce95c24c98f90d9d1ab138c"
+      ],
+      "budget.json": [
+        391353,
+        "5b18c08b28fb782f54ca98ce6a1dd220f269adf1"
+      ],
+      "budgets.json": [
+        18079,
+        "8a909e24f698a3b0f6c637c30ec95e7e17df7ef6"
+      ],
+      "burtin.json": [
+        2743,
+        "d8a82abaad7dba4f9cd8cee402ba3bf07e70d0e4"
+      ],
+      "cars.json": [
+        100492,
+        "1d56d3fa6da01af9ece2d6397892fe5bb6f47c3d"
+      ],
+      "countries.json": [
+        99457,
+        "0070959b7f1a09475baa5099098240ae81026e72"
+      ],
+      "crimea.json": [
+        2183,
+        "d2df500c612051a21fe324237a465a62d5fe01b6"
+      ],
+      "driving.json": [
+        3461,
+        "33d0afc57fb1005e69cd3e8a6c77a26670d91979"
+      ],
+      "earthquakes.json": [
+        1219853,
+        "ed4c47436c09d5cc5f428c233fbd8074c0346fd0"
+      ],
+      "flare-dependencies.json": [
+        34600,
+        "10bbe538daaa34014cd5173b331f7d3c10bfda49"
+      ],
+      "flare.json": [
+        20638,
+        "d232ea60f875de87a7d8fc414876e19356a98b6b"
+      ],
+      "flights-10k.json": [
+        892400,
+        "769a34f3d0442be8f356651463fe925ad8b3759d"
+      ],
+      "flights-200k.json": [
+        9863892,
+        "4722e02637cf5f38ad9ea5d1f48cae7872dce22d"
+      ],
+      "flights-20k.json": [
+        1784867,
+        "20c920b46db4f664bed3e1420b8348527cd7c41e"
+      ],
+      "flights-2k.json": [
+        178495,
+        "d9221dc7cd477209bf87e680be3c881d8fee53cd"
+      ],
+      "flights-5k.json": [
+        446167,
+        "8459fa09e3ba8197928b5dba0b9f5cc380629758"
+      ],
+      "football.json": [
+        1207180,
+        "d07898748997b9716ae699e9c2d5b91b4bb48a51"
+      ],
+      "gallery-examples.json": [
+        260222,
+        "fe2b7909b0da821f61e899374235fb90b676cd67"
+      ],
+      "gapminder.json": [
+        75201,
+        "8cb2f0fc23ce612e5f0c7bbe3dcac57f6764b7b3"
+      ],
+      "income.json": [
+        72770,
+        "50bc780ef4a81e4f67c5ab2686ff10ba9798a951"
+      ],
+      "jobs.json": [
+        936649,
+        "69d386f47305f4d8fd2886e805004fbdd71568e9"
+      ],
+      "londonBoroughs.json": [
+        14732,
+        "d90805055ffdfe5163a7655c4847dc61df45f92b"
+      ],
+      "londonCentroids.json": [
+        2339,
+        "2e24c01140cfbcad5e1c859be6df4efebca2fbf5"
+      ],
+      "londonTubeLines.json": [
+        80097,
+        "1b21ea5339320090b106082bd9d39a1055aadb18"
+      ],
+      "miserables.json": [
+        12372,
+        "a8b0faaa94c7425c49fe36ea1a93319430fec426"
+      ],
+      "monarchs.json": [
+        683,
+        "921dfa487a4198cfe78f743aa0aa87ad921642df"
+      ],
+      "movies.json": [
+        1399981,
+        "e38178f99454568c5160fc759184a1a1471cc558"
+      ],
+      "normal-2d.json": [
+        34398,
+        "4303306ec275209fcba008cbd3a5f29c9e612424"
+      ],
+      "obesity.json": [
+        2202,
+        "6da8129ed0b0333c88302e153824b06f7859aac9"
+      ],
+      "ohlc.json": [
+        5737,
+        "9b3d93e8479d3ddeee29b5e22909132346ac0a3b"
+      ],
+      "penguins.json": [
+        67119,
+        "517b6d3267174b1b65691a37cbd59c1739155866"
+      ],
+      "platformer-terrain.json": [
+        1424097,
+        "01df4411cb16bf758fe8ffa6529507419189edc2"
+      ],
+      "political-contributions.json": [
+        50265,
+        "4aa2e19fa392cc9448aa8ffbdad15b014371f499"
+      ],
+      "population.json": [
+        27665,
+        "680fd336e777314198450721c31227a11f02411f"
+      ],
+      "udistrict.json": [
+        6460,
+        "65675107d81c19ffab260ac1f235f3e477fe8982"
+      ],
+      "unemployment-across-industries.json": [
+        185641,
+        "4d769356c95c40a9807a7d048ab81aa56ae77df0"
+      ],
+      "uniform-2d.json": [
+        34217,
+        "c6120dd8887a0841a9fcc31e247463dbd3d0a996"
+      ],
+      "us-10m.json": [
+        642361,
+        "ff7a7e679c46f2d1eb85cc92521b990f1a7a5c7a"
+      ],
+      "us-state-capitals.json": [
+        4048,
+        "32b4d3a13918b0aa85e62c09495eccf842fffb31"
+      ],
+      "volcano.json": [
+        21167,
+        "841151dbfbc5f6db3e19904557abd7a7aad0efd2"
+      ],
+      "weekly-weather.json": [
+        1281,
+        "bd42a3e2403e7ccd6baaa89f93e7f0c164e0c185"
+      ],
+      "wheat.json": [
+        2085,
+        "cde46b43fc82f4c3c2a37ddcfe99fd5f4d8d8791"
+      ],
+      "world-110m.json": [
+        119410,
+        "a1ce852de6f2713c94c0c284039506ca2d4f3dee"
+      ]
+    }
+  },
+  "schemas": {
+    "repository": "SchemaStore/schemastore",
+    "revision": "8fcc218aed2d6dce873937c7b43de300403fdaa2",
+    "directory": "src/schemas/json",
+    "files": {
+      "abc-clinical-demand-forecast-5.3.0.json": [
+        84827,
+        "052601ff3b7bd432376c2f1fa3db3c72a0f60a6e"
+      ],
+      "abc-supply-plan-9.0.0.json": [
+        48883,
+        "041ec6129aa08f8712c8feeefc9912e72707c0ad"
+      ],
+      "all-contributors.json": [
+        7087,
+        "0a6c15cae8021fa4253485b0d9cbd79d4fd6af7f"
+      ],
+      "allstar-binary.json": [
+        4892,
+        "038b411fa414363ffac13ef433eb37f5aa1d0478"
+      ],
+      "any.json": [
+        280,
+        "0435cafc82160f3b33c8b00b21b801479296d86c"
+      ],
+      "azure-deviceupdate-update-manifest-4.json": [
+        6312,
+        "071537dd61ca20d3ca7ac95e9b1ac8c7d66a7abd"
+      ],
+      "base.json": [
+        20861,
+        "03ed12b6dca60dde2976a90b9e82ced7d1187b73"
+      ],
+      "bosh-cpi-config.json": [
+        1779,
+        "088fec48c3c6d7bef8a87bfb18d5efcf06dfa0d7"
+      ],
+      "cdk.json": [
+        740,
+        "0a33d3458c1cbf0d5890c0bc476a0f0d2c1bb072"
+      ],
+      "cinnamon-spice.info.json": [
+        3336,
+        "03a230fdae18dffde954caec502e5c36c1fd87a8"
+      ],
+      "contextive-glossary.json": [
+        4688,
+        "075ce3b192c8bd1c12ae407b36784c800e52ed0e"
+      ],
+      "creatomic.json": [
+        2848,
+        "06b6a570c9912c20b2d3f679fb51c3d1fb5cbf1b"
+      ],
+      "drupal-libraries.json": [
+        3947,
+        "04ac88d3c011ac154928dc39676f6d6b84176a93"
+      ],
+      "enonic-xp-form-fragment-8.0.0.json": [
+        24609,
+        "087767c121a74cc5267466b3af8427b673c74f06"
+      ],
+      "enonic-xp-site-8.0.0-B4.json": [
+        2363,
+        "05920cacecb8f13fee5900f1f27a3cfac6f73eb7"
+      ],
+      "expo-38.0.0.json": [
+        62158,
+        "023bfd3935313fdb545108f51bd6fb3965a47815"
+      ],
+      "expo-52.0.0.json": [
+        112646,
+        "01c973ad73ca48094c41039103caf144f155b365"
+      ],
+      "jovo-language-model.json": [
+        5438,
+        "04c33cfb8891335e46b83ce1a0fd607ef50089a4"
+      ],
+      "jreleaser-1.15.0.json": [
+        181381,
+        "0916ef3f68b5fda1336a3c6db18e2020189737e0"
+      ],
+      "jsdoc-1.0.0.json": [
+        10269,
+        "03272b2ab351dca4a102bc9dc3dbdfa242f13368"
+      ],
+      "json-patch.json": [
+        1882,
+        "0741ddac2df220b5ee94f5f37ecfa4ac8bd912b7"
+      ],
+      "lerna.json": [
+        9898,
+        "02883dd7ef5fda01da67936eb9abe388b044fbaf"
+      ],
+      "maturin.json": [
+        20905,
+        "0323397365989a2707e4103523170b3d0fbf04c4"
+      ],
+      "minecraft-trim-material.json": [
+        771,
+        "01a37780aa30db167ab04e1f0c527422e136d016"
+      ],
+      "mocharc.json": [
+        5973,
+        "09397b27c0e6f42a27c30a407d0b85357c52ef33"
+      ],
+      "modernizrrc.json": [
+        8447,
+        "016d6704c0fab4511a085e0a9b8425e4608092ba"
+      ],
+      "npm-badges.json": [
+        6061,
+        "0366e4f4e7d3d0d939f1b076d7f1eef5d109c644"
+      ],
+      "okf-0.2.json": [
+        11127,
+        "0a4f09ec53b19d1d0ee8f9b6affdc292337a9aca"
+      ],
+      "paper-plugin.json": [
+        5585,
+        "052fa1edd1474f012ac74763adce018b16f3edc0"
+      ],
+      "partial-fusion-pack-metadata.json": [
+        2499,
+        "0aacde56c68ee0dbfd10fe1054413d686273cb46"
+      ],
+      "periphery.json": [
+        14398,
+        "07bd2dc9d74e3a2b36282c714ddfbb4f01d60a3e"
+      ],
+      "project-1.0.0-beta6.json": [
+        8864,
+        "04b5fbf7f1af77e4d6bcff63dcbbb16a46443bb4"
+      ],
+      "project-1.0.0-beta8.json": [
+        15027,
+        "07b397e51006a654b75974580b526e64a1c1840d"
+      ],
+      "pull-request-labeler.json": [
+        3116,
+        "068db7d45a4cc72e13817b8c7502dba1bd3eca97"
+      ],
+      "sarif-2.0.0-csd.2.beta.2018-10-10.json": [
+        61588,
+        "08874d3ba6ec23363d3db96f8edc489d9023e713"
+      ],
+      "sarif-external-property-file-2.1.0-rtm.1.json": [
+        5906,
+        "02c2f93e3ce4a253e02be31ddb0428f407901eba"
+      ],
+      "slack-app-manifest.json": [
+        255,
+        "00dec5f2caeb5405b7e604216797fd460841e760"
+      ],
+      "solarxy-config.json": [
+        5016,
+        "018701016ef13e3b3537d312d056e6cdf03f4848"
+      ],
+      "tombi.json": [
+        86251,
+        "02cd3f6594f39ab67eaa8f7621bafcf3a163cfb3"
+      ],
+      "traefik-v2.json": [
+        42942,
+        "06300970a420d70d3cbbe58ab2526ee6e5a7393e"
+      ],
+      "traefik-v3-file-provider.json": [
+        99816,
+        "097ede0c8a5530b514153e496cf2db9386ed6ad2"
+      ],
+      "traefik-v3.json": [
+        64324,
+        "0180f4d9e901bad1690c58d8b753bba6d4420bb6"
+      ],
+      "typo3.json": [
+        12308,
+        "049253afc3ef60f9de14a10a030951b952cc4f38"
+      ],
+      "unist.json": [
+        3644,
+        "05be20c340291290711f4b23aa2b0279e5c6bc4c"
+      ],
+      "vs-nesting.json": [
+        8391,
+        "094b3d97c7eae04e822900522675afbe713d4ac3"
+      ]
+    }
+  }
+}

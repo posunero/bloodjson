@@ -1,0 +1,1 @@
+Short wrap-up check before accessing any payloads. Use the same 90 inputs, exactness gate, unchanged bench.measure, geometric mean of median ratios and full eager outputs. Use 9 repeats targeting 1 ms, five original seeds and CPUs for bytes. Secondary text check with the first seed. Omit fresh-process runs. Report this as preliminary.

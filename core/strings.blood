@@ -1,13 +1,21 @@
 namespace bloodjson
 
+// A single range comparison also catches non-ASCII and control bytes.
+// A zero mask has 32 trailing zeros, beyond the 16 lanes examined.
+@inline(always) @overflow(wrap)
+priv fn ascii_stop(s: [u8], i: u64) -> u32 {
+    let b = std.simd.u8x16.load(s, i)
+    ((b == '"') | (b == '\\') | ((b - 32u8) > 95u8)).bitmask().trailing_zeros()
+}
+
 @inline(always)
 priv fn run_end(s: [u8], start: u64) -> (u64, bool) {
     let high: u32 = 0
     let i = start
     // Quotes, escapes, and raw control bytes are the only stopping points.
     // A full vector must fit in the input, even for a one-byte string.
-    while i + 32 <= s.len() {
-        let bytes = std.simd.u8x32.load(s, i)
+    while i + 16 <= s.len() {
+        let bytes = std.simd.u8x16.load(s, i)
         let mask = ((bytes == '"') | (bytes == '\\') | (bytes < 32u8)).bitmask()
         let non_ascii = (bytes >= 128u8).bitmask()
         if mask != 0 {
@@ -17,7 +25,7 @@ priv fn run_end(s: [u8], start: u64) -> (u64, bool) {
             return (i + mask.trailing_zeros().to_u64(), high == 0)
         }
         high = high | non_ascii
-        i += 32
+        i += 16
     }
     while i < s.len() {
         let c = s[i]
@@ -74,7 +82,7 @@ priv fn simple_escapes() -> [u8; 256] {
 
 priv const SIMPLE: [u8; 256] = simple_escapes()
 
-@inline(never)
+@inline(never) @overflow(wrap)
 priv fn escaped_string(s: [u8], mut at: u64, slash: u64, ascii: bool, mut out: std.bytes.Bytes) -> Token fails { Error } {
     let base = out.len()
     let i = slash
@@ -82,7 +90,19 @@ priv fn escaped_string(s: [u8], mut at: u64, slash: u64, ascii: bool, mut out: s
     let tag = ESCAPED
     let all_ascii = ascii
     while i < s.len() {
-        if i > start { out.push_bytes(s[start..i]) }
+        if i > start {
+            // A constant-sized copy can use one vector load and store.
+            // Both buffers must accommodate the whole block. Discard
+            // bytes beyond the run before inspecting its terminator.
+            let n = i - start
+            if n <= 16 && start + 16 <= s.len() {
+                let end = out.len() + n
+                out.push_bytes(s[start..start + 16])
+                out.truncate(end)
+            } else {
+                out.push_bytes(s[start..i])
+            }
+        }
         if s[i] == '"' {
             at = i + 1
             return Token { tag: if all_ascii { ESC_ASCII } else { tag }, data: base, size: (out.len() - base).to_u32() }
@@ -123,7 +143,7 @@ priv fn escaped_string(s: [u8], mut at: u64, slash: u64, ascii: bool, mut out: s
     fail Error { at: i, reason: .StringEnd }
 }
 
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn string(s: [u8], mut at: u64, mut out: std.bytes.Bytes) -> Token fails { Error } {
     let start = at + 1
     let (i, ascii) = run_end(s, start)

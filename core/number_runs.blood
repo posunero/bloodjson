@@ -1,0 +1,105 @@
+namespace bloodjson
+
+// Eight bytes starting at the first digit, XORed with '0'. Mark the
+// non-digits using their high bit or an addition of 118. Carries cannot
+// propagate past a digit or comma, so the second stop is also exact if
+// the first is a comma. A missing stop has bit index 64.
+@inline(always) @overflow(wrap)
+priv fn stops(d: u64) -> u64 {
+    (d | (d + 0x7676767676767676)) & 0x8080808080808080
+}
+
+// Start on a confirmed comma. Always leave the next comma unconsumed,
+// including on a miss, so number() still handles floats, exponents, long
+// integers, irregular separators and the last element of every array.
+@inline(never) @overflow(wrap)
+priv fn integer_run(s: [u8], start: u64, mut nodes: Vec<Token>) -> u64 {
+    let i = start
+    while i + 10 <= s.len() {
+        let first = i + 1
+        let d = std.bytes.load_u64_le(s, first) ^ 0x3030303030303030
+        let mask = stops(d)
+        let a = mask.trailing_zeros() >> 3
+        let end = (mask & (mask - 1)).trailing_zeros() >> 3
+        let b = end - a - 1
+        // Wrapping subtraction rejects empty fields as well as lengths
+        // over four. Check both delimiters, even a comma at byte eight.
+        if a - 1 >= 4 || b - 1 >= 4 { break }
+        if s[first + a] != ',' || s[first + end] != ',' { break }
+        if (s[first] == '0' && a > 1) || (s[first + a + 1] == '0' && b > 1) { break }
+
+        // Right-align each group of digits in four little-endian lanes.
+        // Products within the two halves fit in 16 bits.
+        let x = (d << (8 * (4 - a))) & 0xffffffff
+        let y = (d << (8 * (8 - end))) & (std.u64.MAX << (8 * (8 - b)))
+        let both = x | y
+        let pairs = (both * 10 + (both >> 8)) & 0x00ff00ff00ff00ff
+        let words = (pairs * 100 + (pairs >> 16)) & 0x0000ffff0000ffff
+        nodes.push(Token { tag: INT, size: 0, data: words & 65535 })
+        nodes.push(Token { tag: INT, size: 0, data: words >> 32 })
+        i = first + end
+    }
+
+    // For longer or indented numbers, compare the entire prefix from
+    // comma to first digit, including any minus sign. Three bounded
+    // word loads cover the prefix, digits and following prefix.
+    if i + 24 > s.len() { return i }
+    let next = space(s, i + 1)
+    if next == s.len() { return i }
+    let neg = s[next] == '-'
+    let span = (if neg { next + 1 } else { next }) - i
+    if span > 8 { return i }
+    let shift = (8 - span) * 8
+    let prefix = std.bytes.load_u64_le(s, i) << shift
+    while i + 24 <= s.len() {
+        let first = i + span
+        let d = std.bytes.load_u64_le(s, first) ^ 0x3030303030303030
+        let n = stops(d).trailing_zeros() >> 3
+        let end = first + n
+        if n == 0 || ((d & 255) == 0 && n > 1) { break }
+        if (std.bytes.load_u64_le(s, end) << shift) != prefix { break }
+        let magnitude = eight_digits(d << ((8 - n) * 8))
+        let data = if neg { 0u64 - magnitude } else { magnitude }
+        nodes.push(Token { tag: INT, size: 0, data })
+        i = end
+    }
+    i
+}
+
+// A flat numeric array may be followed by more rows of numbers. Use
+// ordinary number conversion. A nonnumeric entry, nested value or other
+// layout change sends the entire candidate back to the general parser.
+@inline(never) @overflow(wrap)
+priv fn numeric_arrays(s: [u8], mut at: u64, mut nodes: Vec<Token>, mut wide: bool) -> u32 fails { Error } {
+    let count = 0u32
+    let i = at
+    while i + 2 < s.len() && s[i] == ',' {
+        let j = space(s, i + 1)
+        if j == s.len() || s[j] != '[' { break }
+        let start = nodes.len()
+        let was_wide = wide
+        nodes.push(Token { tag: ARRAY, size: 0, data: 0 })
+        // j points to '[' or a comma until a number succeeds. An empty
+        // array or trailing comma therefore cannot pass the close check.
+        while j + 1 < s.len() {
+            let next = space(s, j + 1)
+            if next == s.len() || (s[next] != '-' && !digit(s[next])) { break }
+            j = next
+            let value = number(s, mut j, mut wide)?
+            nodes.push(value)
+            if j == s.len() || s[j] != ',' { break }
+        }
+        j = space(s, j)
+        if j == s.len() || s[j] != ']' {
+            nodes.truncate(start)
+            wide = was_wide
+            break
+        }
+        let size = (nodes.len() - start - 1).to_u32()
+        nodes[start] = Token { tag: ARRAY, size, data: nodes.len() }
+        i = j + 1
+        count += 1
+    }
+    at = i
+    count
+}

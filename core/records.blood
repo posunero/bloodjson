@@ -6,6 +6,7 @@ namespace bloodjson
 priv const RECORD_DEPTH: u64 = 16
 priv const RECORD_SLOTS: u32 = 256
 priv const MIN_RECORD: u64 = 16
+priv const MAX_RECORD: u64 = 16384
 
 @derive(Copy)
 priv struct Record { start: u32, length: u32, node: u32, depth: u32 }
@@ -114,7 +115,7 @@ priv fn repeated(mut r: Records, s: [u8], mut i: u64, depth: u64, mut nodes: Vec
 priv fn remember(mut r: Records, end: u64, depth: u64, node: u64) {
     let opened = r.open[depth]
     let n = end - opened.start.to_u64()
-    if n < MIN_RECORD || n > 16384 { return }
+    if n < MIN_RECORD || n > MAX_RECORD { return }
     let slot = opened.bucket.to_u64()
     r.slots[slot + 1] = r.slots[slot]
     r.slots[slot] = Record {

@@ -1,0 +1,39 @@
+namespace bloodjson
+
+test "integer runs keep the next comma for the caller" {
+    let nodes = Vec.new<Token>()
+    let raw: [u8] = ",0,1234,56,789,42,1e-3,0.5,0,1234,9999,10000001,1,2,3,4,5]"
+    let end = integer_run(raw, 0, mut nodes)
+    assert std.bytes.eq(raw[0..end], ",0,1234,56,789,42")
+    let want = [0u64, 1234, 56, 789, 42]
+    assert nodes.len() == want.len()
+    for i in 0..nodes.len() {
+        assert nodes[i].tag == INT
+        assert nodes[i].data == want[i]
+    }
+    nodes.clear()
+    let spaced: [u8] = ",\n  -0001,\n  -0,\n  -2,\n  -3,\n  -4,\n  -5]"
+    assert integer_run(spaced, 0, mut nodes) == 0
+    assert nodes.len() == 0
+    let signed: [u8] = ",\n  -12345678,\n  -3,\n   4,\n  -6,\n  -7,\n  -8,\n  -9]"
+    let stop = integer_run(signed, 0, mut nodes)
+    assert std.bytes.eq(signed[0..stop], ",\n  -12345678")
+    assert nodes.len() == 1
+    assert nodes[0].data.to_i64() == -12345678
+}
+
+test "a numeric sibling must close after a value" {
+    let src: [u8] = "[[1,2],[3,4],[5,6],[7,[8],9],[10],[],[11, 12, 13]]"
+    let doc = parse(src)?
+    assert doc.root().len() == .Some(7)
+    let .Some(row) = doc.root().at(3) else { assert false; return }
+    let .Some(inner) = row.at(1) else { assert false; return }
+    let .Some(x) = inner.at(0) else { assert false; return }
+    assert x.as_i64() == .Some(8)
+    let .Some(last) = doc.root().at(6) else { assert false; return }
+    assert last.len() == .Some(3)
+    for bad in ["[[1],[2,]]", "[[1],[2 3]]", "[[1],[2.]]", "[[1],[2,3, ]]",
+                "[[1],[2],[-]]", "[[1],[2,3],[],]", "[[1],[2,,3]]"] {
+        assert (try parse(bad)).is_err()
+    }
+}

@@ -4,7 +4,7 @@ from struct import Struct as _Struct
 
 from ._native import _extract, clear_key_cache, loads
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 __all__ = ["loads", "load", "extract", "clear_key_cache", "JSONDecodeError"]
 _step = _Struct("<BQ").pack
 

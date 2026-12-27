@@ -1,0 +1,192 @@
+namespace bloodjson
+
+// Tables often repeat every member name and delimiter in the same order.
+// Keep one small plan on the stack while reading a run of siblings. No
+// plan or offsets survive the parse, and a miss resumes at the last comma.
+priv const ROW_FIELDS: u32 = 64
+priv const ROW_LEVELS: u64 = 2
+
+@derive(Copy)
+priv struct Field { key: Token, pos: u64, span: u64 }
+
+// Use two similar objects as a hint. The preceding object must end where
+// this member started, including its outer name in a dictionary of rows.
+// Avoid speculative work on large subtrees with many nested values.
+@inline(always)
+priv fn row_candidate(nodes: [Token], first: u64, fields: u32, named: bool) -> bool {
+    let width = nodes.len() - first
+    if width > 4 * fields.to_u64() + 9 { return false }
+    let end = if named { first - 1 } else { first }
+    if width > end { return false }
+    let prev = end - width
+    let t = nodes[prev]
+    t.tag == OBJECT && t.size == fields && t.data == end &&
+        nodes[prev + 1].size == nodes[first + 1].size
+}
+
+// Compare against an already validated span. Two overlapping word
+// comparisons cover every byte for lengths 8 through 16.
+@inline(always) @overflow(wrap)
+priv fn matches_field(s: [u8], i: u64, f: Field) -> bool {
+    let n = f.span
+    if i + n > s.len() { return false }
+    if n >= 8 && n <= 16 {
+        let a = std.bytes.load_u64_le(s, i) ^ std.bytes.load_u64_le(s, f.pos)
+        let b = std.bytes.load_u64_le(s, i + n - 8) ^ std.bytes.load_u64_le(s, f.pos + n - 8)
+        return (a | b) == 0
+    }
+    std.bytes.eq(s[i..i + n], s[f.pos..f.pos + n])
+}
+
+// A dictionary of rows also needs the key *outside* each record. It can
+// vary independently of the layout. Escapes or unusual spacing go through
+// the general parser without having touched the output buffers.
+@inline(always) @overflow(wrap)
+priv fn outer_name(s: [u8], mut i: u64, mut name: Token) -> bool {
+    if i >= s.len() || s[i] != '"' { return false }
+    let start = i + 1
+    let (end, ascii) = run_end(s, start)
+    if end + 1 >= s.len() || s[end] != '"' || s[end + 1] != ':' { return false }
+    name = Token { tag: if ascii { ASCII } else { STRING }, size: (end - start).to_u32(), data: start }
+    i = space(s, end + 2)
+    true
+}
+
+@inline(never) @overflow(wrap)
+priv fn more_rows(s: [u8], mut at: u64, mut nodes: Vec<Token>, mut wide: bool,
+    mut decoded: std.bytes.Bytes, first: u64, fields: u32, named: bool,
+    mut records: Records, depth: u64) -> u32 fails { Error } {
+    let n = fields.to_u64()
+    let i = at
+    if i + 1 >= s.len() || s[i] != ',' { return 0 }
+    let j = space(s, i + 1)
+    let outer = Token { tag: 0, size: 0, data: 0 }
+    if named && !outer_name(s, mut j, mut outer) { return 0 }
+    if j >= s.len() || s[j] != '{' { return 0 }
+
+    // Check the first sibling against both whole-object candidates. An
+    // alternating run of identical records can skip all of its values.
+    if records.budget > 0 {
+        if named { nodes.push(outer) }
+        if repeated(mut records, s, mut j, depth, mut nodes) {
+            at = j
+            return 1
+        }
+        if named { nodes.truncate(nodes.len() - 1) }
+    }
+
+    // Include the opening brace or comma, whitespace, quotes, complete
+    // ASCII name and colon in each comparison. These spans come from
+    // ordinary object parsing, never from a speculative row.
+    let plan = [Field { key: nodes[first], pos: 0, span: 0 }; 64]
+    let idx = first + 1
+    for k in 0..n {
+        let key = nodes[idx]
+        if key.tag != ASCII { return 0 }
+        let pos = key.data - 2
+        while pos > 0 && s[pos] <= ' ' { pos -= 1 }
+        if s[pos] != (if k == 0 { '{' } else { ',' }) { return 0 }
+        let colon = space(s, key.data + key.size.to_u64() + 1)
+        let end = space(s, colon + 1)
+        let f = Field { key, pos, span: end - pos }
+        if k == 0 && !matches_field(s, j, f) { return 0 }
+        plan[k] = f
+        idx = sibling(nodes[idx + 1], idx + 1)
+    }
+    let done = 0u32
+    while j < s.len() && s[j] == '{' {
+        let prev = nodes.len()
+        let before = decoded.len()
+        let was_wide = wide
+        if named { nodes.push(outer) }
+        let head = nodes.len()
+        let nested = false
+        nodes.push(Token { tag: ROW, size: fields, data: head + 1 + 2 * n })
+        let k = 0u64
+        while k < n {
+            let f = plan[k]
+            if !matches_field(s, j, f) { break }
+            j += f.span
+            if j == s.len() { break }
+            let c = s[j]
+            nodes.push(f.key)
+            if c == '[' || c == '{' {
+                if !row_child(s, mut j, mut nodes, mut wide, mut decoded, ROW_LEVELS)? { break }
+                nested = true
+                k += 1
+                continue
+            }
+            // A literal miss returns to the separator that began the
+            // candidate. The general loop reports its exact error.
+            let t = match c {
+                '"' => string(s, mut j, mut decoded)?,
+                _ if c == '-' || digit(c) => number(s, mut j, mut wide)?,
+                _ => {
+                    let tag = literal(s, mut j)
+                    if tag == NO_LITERAL { break }
+                    Token { tag, size: 0, data: 0 }
+                }
+            }
+            nodes.push(t)
+            k += 1
+        }
+        if k == n { j = space(s, j) }
+        if k != n || j == s.len() || s[j] != '}' {
+            nodes.truncate(prev)
+            decoded.truncate(before)
+            wide = was_wide
+            break
+        }
+        if nested { nodes[head] = Token { tag: NESTED_ROW, size: fields, data: nodes.len() } }
+        done += 1
+        i = j + 1
+        if i + 1 >= s.len() || s[i] != ',' { break }
+        j = space(s, i + 1)
+        if named && !outer_name(s, mut j, mut outer) { break }
+    }
+    at = i
+    done
+}
+
+// Only shallow children use this loop. The caller reserves ROW_LEVELS
+// within the record depth limit. Deeper inputs return to the ordinary
+// iterative parser, which retains the full MAX_DEPTH allowance.
+@inline(never) @overflow(wrap)
+priv fn row_child(s: [u8], mut at: u64, mut nodes: Vec<Token>, mut wide: bool,
+    mut decoded: std.bytes.Bytes, levels: u64) -> bool fails { Error } {
+    let first = nodes.len()
+    let object = s[at] == '{'
+    let close = if object { '}' } else { ']' }
+    let kind = if object { OBJECT } else { ARRAY }
+    nodes.push(Token { tag: kind, size: 0, data: first + 1 })
+    let j = space(s, at + 1)
+    if j < s.len() && s[j] == close {
+        at = j + 1
+        return true
+    }
+    let count = 0u32
+    while j < s.len() {
+        if object {
+            member(s, mut j, mut nodes, mut decoded)?
+            if j == s.len() { return false }
+        }
+        if s[j] == '{' || s[j] == '[' {
+            if levels < 2 || !row_child(s, mut j, mut nodes, mut wide, mut decoded, levels - 1)? {
+                return false
+            }
+        } else {
+            nodes.push(scalar(s, mut j, mut wide, mut decoded)?)
+        }
+        count += 1
+        j = space(s, j)
+        if j == s.len() { return false }
+        if s[j] == close {
+            at = j + 1
+            nodes[first] = Token { tag: kind, size: count, data: nodes.len() }
+            return true
+        }
+        if s[j] != ',' { return false }
+        j = space(s, j + 1)
+    }
+    false
+}

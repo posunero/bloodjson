@@ -6,17 +6,14 @@ the grammar, UTF-8, escapes, numbers and navigation. A small [Blood bridge](brid
 passes the finished document to a [C extension](python/native.c) that builds
 ordinary Python objects. Both interfaces use the same parser.
 
-Version **0.3.0** adds `extract(data, path)` and improves handling of escaped
-text, repeated keys, and whitespace in arrays. The Blood and CPython
-decoders both pass all 283 required JSONTestSuite cases.
+Version **0.4.0** speeds up runs of similar objects, integer arrays, numeric
+matrices and escaped strings. The Blood and CPython decoders both pass
+all 283 required JSONTestSuite cases.
 
-On CPython 3.12.14, full decoding of 19 held-out files averaged **5.1%
-higher throughput than 0.2.0** across bytes and text. Throughput was
-1.45× that of pysimdjson and 2.40× that of python-rapidjson. The average
-was within 1% of orjson, which won 25 of 38 cases. Results vary by input.
-See the [0.3.0 measurements](PERFORMANCE.md) for the per-file timings,
-controls and separate field lookup comparison. The [0.2.0 report](OPTIMIZATION.md)
-and [first release comparison](COMPARISON.md) preserve earlier results.
+See the [90-file comparison](benchmarks/round4/) for the preliminary timing
+results, per-file losses, raw samples and controls. Earlier results cover
+[0.3.0 and field extraction](PERFORMANCE.md), [0.2.0](OPTIMIZATION.md)
+and the [first release](COMPARISON.md).
 
 ## Python
 
@@ -43,7 +40,7 @@ CPU-specific build, use `BLOOD_CPU=native python -m pip install .`. Set
 
 If you already have a wheel bundle for Linux x86-64 with glibc 2.34+, install
 from its extracted directory using
-`python -m pip install --no-index --find-links ./wheels bloodjson==0.3.0`.
+`python -m pip install --no-index --find-links ./wheels bloodjson==0.4.0`.
 
 ### Decode a document
 
@@ -189,6 +186,13 @@ following any reference to a previously validated object.
   Python makes independent copies of all lists and dictionaries, including
   nested ones. Only shallow records qualify for copying, with recursion
   bounded to 16 levels. No record or document cache survives the call.
+- For similar sibling objects the parser checks every key and separator
+  before reusing its layout. The Python builder can share equal immutable
+  fields within the document. On GIL-enabled release builds of CPython
+  3.11–3.15 with the matching internal dictionary header, it can fill a
+  private copy of a dictionary directly. Other builds use ordinary item
+  insertion. Set `CFLAGS=-DBLOODJSON_PORTABLE_DICT` when compiling to
+  force the fallback.
 
 ## Verification
 

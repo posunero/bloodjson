@@ -6,6 +6,19 @@ import bloodjson
 
 
 class UnicodeTests(unittest.TestCase):
+    def test_spans_between_escapes_and_at_eof(self):
+        for n in range(35):
+            for code in (r"\n", r"\\", r'\"', r"\u0000", r"\udfff", r"\ud83d\udca1"):
+                for suffix in ("", "é", "📂"):
+                    fragment = "x" * n + suffix
+                    literal = '"' + fragment + code + fragment + code + fragment + '"'
+                    expected = json.loads(literal)
+                    self.assertEqual(bloodjson.loads(literal.encode()), expected)
+                    raw = "[" + ",".join([literal] * 6) + "]"
+                    self.assertEqual(bloodjson.loads(raw), [expected] * 6)
+                    with self.assertRaises(bloodjson.JSONDecodeError):
+                        bloodjson.loads(literal[:-1].encode())
+
     def test_all_unicode_scalars(self):
         for lo, hi in ((0, 0xD800), (0xE000, 0x110000)):
             for first in range(lo, hi, 4096):

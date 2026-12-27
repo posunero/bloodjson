@@ -12,9 +12,9 @@ priv fn space(s: [u8], i: u64) -> u64 {
     if i >= s.len() || s[i] > ' ' { return i }
     let c = s[i]
     let j = i + 1
-    if c == '\n' && j + 32 < s.len() {
-        let b = std.simd.u8x32.load(s, j)
-        j += (b != ' ').bitmask().trailing_zeros().to_u64()
+    if c == '\n' && j + 16 < s.len() {
+        let b = std.simd.u8x16.load(s, j)
+        j += ((b != ' ').bitmask() | 65536).trailing_zeros().to_u64()
     } else if c != ' ' {
         return whitespace(s, i)
     }
@@ -97,9 +97,15 @@ priv fn more_literals(src: [u8], mut at: u64, mut nodes: Vec<Token>) -> u32 {
 // Accept the same whitespace as the general loop after a comma. On a
 // change of type, leave the comma for the ordinary separator checks.
 @inline(never) @overflow(wrap)
-priv fn more_numbers(s: [u8], mut at: u64, mut nodes: Vec<Token>, mut wide: bool) -> u32 fails { Error } {
+priv fn more_numbers(s: [u8], mut at: u64, mut nodes: Vec<Token>,
+    mut wide: bool, integer: bool) -> u32 fails { Error } {
     let start = nodes.len()
     let i = at
+    // A closing bracket nearby makes the setup for a run unnecessary.
+    if integer && i + 16 <= s.len() && s[i] == ',' &&
+        (std.simd.u8x16.load(s, i) == ']').bitmask() == 0 {
+        i = integer_run(s, i, mut nodes)
+    }
     while i + 1 < s.len() && s[i] == ',' {
         let next = space(s, i + 1)
         if next == s.len() { break }
@@ -155,12 +161,12 @@ priv fn capacity(src: [u8]) -> u64 {
 priv fn member(s: [u8], mut i: u64, mut nodes: Vec<Token>, mut decoded: std.bytes.Bytes) fails { Error } {
     if i >= s.len() || s[i] != '"' { fail Error { at: i, reason: .Key } }
     let start = i + 1
-    if start + 33 <= s.len() {
-        // A short unescaped ASCII name followed directly by a colon.
-        // Combine the control-byte and non-ASCII checks into one range.
-        let b = std.simd.u8x32.load(s, start)
-        let mask = ((b == '"') | (b == '\\') | ((b - 32u8) > 95u8)).bitmask()
-        let size = mask.trailing_zeros()
+    if start + 17 <= s.len() {
+        // Check a second vector only if the name fills the first one.
+        let size = ascii_stop(s, start)
+        if size == 32 && start + 33 <= s.len() {
+            size = 16 + ascii_stop(s, start + 16)
+        }
         let end = start + size.to_u64()
         if size < 32 && s[end] == '"' && s[end + 1] == ':' {
             nodes.push(Token { tag: ASCII, size, data: start })
@@ -177,6 +183,22 @@ priv fn general_member(s: [u8], mut i: u64, mut nodes: Vec<Token>, mut decoded: 
     i = space(s, i)
     if i >= s.len() || s[i] != ':' { fail Error { at: i, reason: .Colon } }
     i = space(s, i + 1)
+}
+
+// The general parser and the record loop share all scalar validation.
+// The caller has already handled opening braces and brackets.
+@inline(always)
+priv fn scalar(s: [u8], mut i: u64, mut wide: bool, mut decoded: std.bytes.Bytes) -> Token fails { Error } {
+    let c = s[i]
+    match c {
+        '"' => string(s, mut i, mut decoded)?,
+        _ if c == '-' || digit(c) => number(s, mut i, mut wide)?,
+        _ => {
+            let tag = literal(s, mut i)
+            if tag == NO_LITERAL { fail bad_literal(s, i) }
+            Token { tag, size: 0, data: 0 }
+        }
+    }
 }
 
 /// Validate the input as UTF-8 and parse exactly one RFC 8259 value.
@@ -231,22 +253,14 @@ pub fn parse_prevalidated_utf8(src: [u8]) -> Document from { src } fails { Error
                 continue
             }
         } else {
-            let t = match c {
-                '"' => string(src, mut i, mut decoded)?,
-                _ if c == '-' || digit(c) => number(src, mut i, mut wide)?,
-                _ => {
-                    let tag = literal(src, mut i)
-                    if tag == NO_LITERAL { fail bad_literal(src, i) }
-                    Token { tag, size: 0, data: 0 }
-                }
-            }
+            let t = scalar(src, mut i, mut wide, mut decoded)?
             nodes.push(t)
 
             if t.tag <= FLOAT && parent != ROOT && nodes[parent].tag == ARRAY {
                 if t.tag <= TRUE {
                     count += more_literals(src, mut i, mut nodes)
                 } else {
-                    count += more_numbers(src, mut i, mut nodes, mut wide)?
+                    count += more_numbers(src, mut i, mut nodes, mut wide, t.tag == INT)?
                 }
             }
         }
@@ -271,15 +285,32 @@ pub fn parse_prevalidated_utf8(src: [u8]) -> Document from { src } fails { Error
                 fail Error { at: i, reason: if object { .ObjectEnd } else { .ArrayEnd } }
             }
             let end = nodes.len()
-            let pair = !object && count == 2 && end == parent + 3
+            let first = parent
+            let fields = count
+            let flat = !object && end == parent + 1 + count.to_u64()
             nodes[parent] = Token { tag: header.tag, size: count, data: end }
             if object && records.budget > 0 { remember(mut records, i + 1, depth - 1, parent) }
             parent = header.data
             count = header.size
             depth -= 1
             i += 1
-            if pair && parent != ROOT && nodes[parent].tag == ARRAY {
-                count += more_pairs(src, mut i, mut nodes)
+            if flat && parent != ROOT && nodes[parent].tag == ARRAY {
+                let left = nodes[first + 1].tag
+                let right = nodes[end - 1].tag
+                if fields == 2 && left == FLOAT && right == FLOAT &&
+                    i + 1 < src.len() && src[i + 1] == '[' {
+                    count += more_pairs(src, mut i, mut nodes)
+                } else if i < src.len() && src[i] == ',' &&
+                    left >= INT && left <= FLOAT && right >= INT && right <= FLOAT {
+                    count += numeric_arrays(src, mut i, mut nodes, mut wide)?
+                }
+            } else if object && parent != ROOT && fields <= ROW_FIELDS
+                && depth + 1 + ROW_LEVELS <= RECORD_DEPTH {
+                let named = nodes[parent].tag == OBJECT
+                if row_candidate(nodes.view_of(), first, fields, named) {
+                    count += more_rows(src, mut i, mut nodes, mut wide, mut decoded,
+                        first, fields, named, mut records, depth)?
+                }
             }
         }
     }
