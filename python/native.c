@@ -14,7 +14,7 @@ typedef struct {
 enum {
     BJ_NULL, BJ_FALSE, BJ_TRUE, BJ_INT, BJ_BIG, BJ_FLOAT, BJ_STRING,
     BJ_ESCAPED, BJ_SURROGATE, BJ_ARRAY, BJ_OBJECT, BJ_ASCII,
-    BJ_REFERENCE, BJ_TEMPLATE
+    BJ_ESC_ASCII, BJ_REFERENCE, BJ_TEMPLATE
 };
 enum { TEMPLATE_LIMIT = 256, LOCAL_CHARS = 512 };
 _Static_assert(sizeof(Token) == 16, "incompatible Blood token layout");
@@ -23,7 +23,9 @@ _Static_assert(sizeof(Token) == 16, "incompatible Blood token layout");
 // memo in the extension module's state, never in a process global. Keys
 // own their bytes, so no input, token or mutable value is retained.
 enum { KEY_BITS = 10, KEY_COUNT = 1 << KEY_BITS, KEY_PROBES = 3, KEY_BYTES = 64 };
-typedef struct { PyObject *names[KEY_COUNT]; } KeyCache;
+typedef struct {
+    struct { PyObject *name; uint64_t ends; } entries[KEY_COUNT];
+} KeyCache;
 
 typedef struct {
     const char *src;
@@ -42,20 +44,29 @@ static inline uint32_t char_count(const char *s, size_t size) {
 }
 
 typedef struct {
+    PyObject *source;
+    Py_ssize_t start, end;
+    int ready;
+} Template;
+
+typedef struct {
     const char *src, *decoded;
     PyObject *original;
     size_t byte_pos;
     Py_ssize_t char_pos;
-    PyObject **templates;
+    Template *templates;
+    Context *ctx;
+    const Token *nodes;
+    size_t start;
 } Builder;
 
-// The input to this function is already validated. Start with 4-byte
-// code units for short mixed strings, then let CPython compact once.
-// This avoids resizing the Unicode object each time a wider code point
-// follows an ASCII/Latin-1/BMP prefix.
+// Blood has validated the input. Decode short mixed strings into a
+// fixed scratch array and track the storage width in the same pass.
+// Only multibyte code points can require more than ASCII storage.
 static PyObject *mixed_string(const uint8_t *s, size_t size) {
     Py_UCS4 chars[LOCAL_CHARS];
     size_t used = 0;
+    uint32_t wide = 0;
     for (size_t i = 0; i < size;) {
         uint32_t c = s[i++];
         if (c >= 0xc0) {
@@ -74,10 +85,26 @@ static PyObject *mixed_string(const uint8_t *s, size_t size) {
                 c = (c << 6) | (s[i++] & 63);
             }
             c = (c << 6) | (s[i++] & 63);
+            wide |= c;
         }
         chars[used++] = c;
     }
-    return PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, chars, (Py_ssize_t)used);
+    if (used == 1) return PyUnicode_FromOrdinal((int)chars[0]);
+    // OR preserves all width thresholds, but combining bits from
+    // several code points may exceed Unicode's maximum.
+    if (wide > 0xffff) wide = 0x10ffff;
+    PyObject *out = PyUnicode_New((Py_ssize_t)used, wide);
+    if (!out) return NULL;
+    if (wide > 0xffff) {
+        memcpy(PyUnicode_4BYTE_DATA(out), chars, used * sizeof(Py_UCS4));
+    } else if (wide > 255) {
+        Py_UCS2 *dst = PyUnicode_2BYTE_DATA(out);
+        for (size_t i = 0; i < used; ++i) dst[i] = (Py_UCS2)chars[i];
+    } else {
+        Py_UCS1 *dst = PyUnicode_1BYTE_DATA(out);
+        for (size_t i = 0; i < used; ++i) dst[i] = (Py_UCS1)chars[i];
+    }
+    return out;
 }
 
 static inline const char *string_data(const Token *t, const Builder *s) {
@@ -104,8 +131,8 @@ static __attribute__((noinline)) PyObject *make_unicode(const Token *t, Builder 
 }
 
 static inline __attribute__((always_inline)) PyObject *make_string(const Token *t, Builder *s) {
-    if (t->tag == BJ_ASCII) {
-        const char *data = s->src + t->data;
+    if (t->tag == BJ_ASCII || t->tag == BJ_ESC_ASCII) {
+        const char *data = string_data(t, s);
         size_t n = t->size;
         if (n == 1) return PyUnicode_FromOrdinal((uint8_t)data[0]);
         PyObject *out = PyUnicode_New((Py_ssize_t)n, 127);
@@ -115,16 +142,29 @@ static inline __attribute__((always_inline)) PyObject *make_string(const Token *
     return make_unicode(t, s);
 }
 
-static inline unsigned key_slot(const char *s, uint32_t n) {
-    uint32_t h;
+// The first and last four bytes represent the whole name through
+// length eight, including overlap. Pack shorter names without reading
+// past their end. Length is compared separately on every cache hit.
+static inline uint64_t key_ends(const char *s, uint32_t n) {
     if (n >= 4) {
         uint32_t a, b;
         memcpy(&a, s, 4);
         memcpy(&b, s + n - 4, 4);
-        h = (a + n) ^ (b * 33u);
-    } else {
-        h = n;
-        for (uint32_t i = 0; i < n; ++i) h = h * 257u + (uint8_t)s[i];
+        return ((uint64_t)b << 32) | a;
+    }
+    uint32_t a = 0;
+    for (uint32_t i = 0; i < n; ++i) a = (a << 8) | (uint8_t)s[i];
+    return a;
+}
+
+static inline unsigned key_slot(const char *s, uint32_t n, uint64_t ends) {
+    uint32_t h = ((uint32_t)ends + n) ^ ((uint32_t)(ends >> 32) * 33u);
+    // Distinguish names with the same prefix and suffix. This is
+    // only a bucket hint. Longer names still compare the full middle.
+    if (n > 8) {
+        uint32_t mid;
+        memcpy(&mid, s + (n - 4) / 2, 4);
+        h ^= mid * 113u;
     }
     return (h * 2654435761u) >> (32 - KEY_BITS);
 }
@@ -134,19 +174,21 @@ static inline unsigned key_slot(const char *s, uint32_t n) {
 // Return a strong reference even if another call later evicts the slot.
 static inline PyObject *member_name(KeyCache *cache, const Token *t, Builder *builder) {
     const char *s = builder->src + t->data;
-    unsigned first = key_slot(s, t->size);
+    uint64_t ends = key_ends(s, t->size);
+    unsigned first = key_slot(s, t->size, ends);
     for (unsigned probe = 0; probe < KEY_PROBES; ++probe) {
         unsigned i = (first + probe) & (KEY_COUNT - 1);
-        PyObject *key = cache->names[i];
+        PyObject *key = cache->entries[i].name;
         if (key != NULL) {
-            if (PyUnicode_GET_LENGTH(key) == t->size &&
-                memcmp(PyUnicode_1BYTE_DATA(key), s, t->size) == 0)
+            if (cache->entries[i].ends == ends && PyUnicode_GET_LENGTH(key) == t->size &&
+                (t->size <= 8 || memcmp(PyUnicode_1BYTE_DATA(key) + 4, s + 4, t->size - 8) == 0))
                 return Py_NewRef(key);
             if (probe + 1 < KEY_PROBES) continue;
         }
         PyObject *obj = make_string(t, builder);
         if (!obj) return NULL;
-        cache->names[i] = obj;
+        cache->entries[i].name = obj;
+        cache->entries[i].ends = ends;
         Py_XDECREF(key);
         return Py_NewRef(obj);
     }
@@ -156,7 +198,7 @@ static inline PyObject *member_name(KeyCache *cache, const Token *t, Builder *bu
 static int visit_keys(PyObject *module, visitproc visit, void *arg) {
     KeyCache *cache = PyModule_GetState(module);
     if (cache) {
-        for (unsigned i = 0; i < KEY_COUNT; ++i) Py_VISIT(cache->names[i]);
+        for (unsigned i = 0; i < KEY_COUNT; ++i) Py_VISIT(cache->entries[i].name);
     }
     return 0;
 }
@@ -164,7 +206,10 @@ static int visit_keys(PyObject *module, visitproc visit, void *arg) {
 static int clear_names(PyObject *module) {
     KeyCache *cache = PyModule_GetState(module);
     if (cache) {
-        for (unsigned i = 0; i < KEY_COUNT; ++i) Py_CLEAR(cache->names[i]);
+        for (unsigned i = 0; i < KEY_COUNT; ++i) {
+            cache->entries[i].ends = 0;
+            Py_CLEAR(cache->entries[i].name);
+        }
     }
     return 0;
 }
@@ -191,7 +236,7 @@ static PyObject *big_integer(const char *src, const Token *t) {
 // leaves, but recursively copy every mutable value. The Blood parser stops
 // learning and matching templates at depth 16. Deep JSON still takes the
 // nonrecursive path below.
-static PyObject *copy_record(PyObject *src) {
+static PyObject *copy_record(PyObject *src, Template *plan) {
     if (PyList_CheckExact(src)) {
         Py_ssize_t n = PyList_GET_SIZE(src);
         PyObject *out = PyList_New(n);
@@ -199,7 +244,7 @@ static PyObject *copy_record(PyObject *src) {
         for (Py_ssize_t i = 0; i < n; ++i) {
             PyObject *value = PyList_GET_ITEM(src, i);
             PyObject *item = PyList_CheckExact(value) || PyDict_CheckExact(value)
-                           ? copy_record(value) : Py_NewRef(value);
+                           ? copy_record(value, NULL) : Py_NewRef(value);
             if (!item) {
                 Py_DECREF(out);
                 return NULL;
@@ -210,11 +255,22 @@ static PyObject *copy_record(PyObject *src) {
     }
     PyObject *out = PyDict_Copy(src);
     if (out == NULL) return NULL;
-    Py_ssize_t pos = 0;
+    // The source dictionary is private and stays unchanged until the
+    // entire result is ready. Remember iterator positions, never borrowed
+    // references. Subsequent copies can skip immutable prefixes and tails.
+    int learn = plan && !plan->ready;
+    int bounded = plan && plan->ready;
+    Py_ssize_t pos = bounded ? plan->start : 0;
     PyObject *key, *value;
-    while (PyDict_Next(src, &pos, &key, &value)) {
+    while (!bounded || pos != plan->end) {
+        Py_ssize_t prev = pos;
+        if (!PyDict_Next(src, &pos, &key, &value)) break;
         if (!PyList_CheckExact(value) && !PyDict_CheckExact(value)) continue;
-        PyObject *child = copy_record(value);
+        if (learn) {
+            if (plan->end == 0) plan->start = prev;
+            plan->end = pos;
+        }
+        PyObject *child = copy_record(value, NULL);
         if (!child || PyDict_SetItem(out, key, child) < 0) {
             Py_XDECREF(child);
             Py_DECREF(out);
@@ -222,12 +278,13 @@ static PyObject *copy_record(PyObject *src) {
         }
         Py_DECREF(child);
     }
+    if (learn) plan->ready = 1;
     return out;
 }
 
 static void clear_templates(Builder *builder) {
     if (builder->templates) {
-        for (int i = 0; i < TEMPLATE_LIMIT; ++i) Py_XDECREF(builder->templates[i]);
+        for (int i = 0; i < TEMPLATE_LIMIT; ++i) Py_XDECREF(builder->templates[i].source);
         PyMem_Free(builder->templates);
     }
 }
@@ -236,6 +293,25 @@ static inline PyObject *float_value(const Token *t) {
     double value;
     memcpy(&value, &t->data, sizeof(value));
     return PyFloat_FromDouble(value);
+}
+
+static PyObject *build_value(Context *, const Token *, size_t, const char *, size_t);
+
+static PyObject *reference(const Token *t, Builder *b) {
+    if (t->size < TEMPLATE_LIMIT) {
+        if (b->templates && b->templates[t->size].source) {
+            Template *plan = &b->templates[t->size];
+            return copy_record(plan->source, plan);
+        }
+        // A selected subtree may refer to an object earlier in the
+        // document. Rebuild that object from its already validated tokens.
+        // Each nested reference is deeper and limited by RECORD_DEPTH.
+        if (t->data < b->start && b->nodes[t->data].tag == BJ_TEMPLATE + t->size &&
+            b->nodes[t->data].data <= b->start)
+            return build_value(b->ctx, b->nodes, b->start, b->decoded, (size_t)t->data);
+    }
+    PyErr_SetString(PyExc_SystemError, "missing Blood record template");
+    return NULL;
 }
 
 static inline __attribute__((always_inline))
@@ -248,12 +324,7 @@ PyObject *scalar(const Token *t, Builder *builder) {
         case BJ_FLOAT: return float_value(t);
         case BJ_ARRAY: return PyList_New(0);  // empty child in a flat array
         case BJ_OBJECT: return PyDict_New();
-        case BJ_REFERENCE:
-            if (!builder->templates || t->size >= TEMPLATE_LIMIT || !builder->templates[t->size]) {
-                PyErr_SetString(PyExc_SystemError, "missing Blood record template");
-                return NULL;
-            }
-            return copy_record(builder->templates[t->size]);
+        case BJ_REFERENCE: return reference(t, builder);
         default: return make_string(t, builder);
     }
 }
@@ -266,12 +337,11 @@ typedef struct {
     uint32_t used, count;
 } Frame;
 
-int32_t bj_build(uint64_t handle, const Token *nodes, size_t count,
-                 const uint8_t *text, size_t text_len) {
-    (void)text_len;
-    Context *ctx = (Context *)(uintptr_t)handle;
-    Builder builder = {ctx->src, (const char *)text, ctx->unicode_input, 0, 0, NULL};
-    const Token *p = nodes;
+static PyObject *build_value(Context *ctx, const Token *nodes, size_t count,
+                             const char *text, size_t start) {
+    Builder builder = {.src = ctx->src, .decoded = text, .original = ctx->unicode_input,
+                       .ctx = ctx, .nodes = nodes, .start = start};
+    const Token *p = nodes + start;
     Frame local[32];
     Frame *stack = local;
     size_t depth = 0, capacity = 32;
@@ -301,14 +371,14 @@ int32_t bj_build(uint64_t handle, const Token *nodes, size_t count,
                     goto fail;
                 }
                 if (!builder.templates) {
-                    builder.templates = PyMem_Calloc(TEMPLATE_LIMIT, sizeof(PyObject *));
+                    builder.templates = PyMem_Calloc(TEMPLATE_LIMIT, sizeof(Template));
                     if (!builder.templates) {
                         Py_DECREF(value);
                         PyErr_NoMemory();
                         goto fail;
                     }
                 }
-                builder.templates[t->tag - BJ_TEMPLATE] = Py_NewRef(value);
+                builder.templates[t->tag - BJ_TEMPLATE].source = Py_NewRef(value);
             }
             // Skip scalar dispatch for a pair of floats. Other arrays
             // with one token per element can also bypass the frame stack.
@@ -359,8 +429,7 @@ int32_t bj_build(uint64_t handle, const Token *nodes, size_t count,
             if (depth == 0) {
                 if (stack != local) PyMem_Free(stack);
                 clear_templates(&builder);
-                ctx->result = value;
-                return 1;
+                return value;
             }
             Frame *parent = &stack[depth - 1];
             if (parent->key == NULL) {
@@ -389,7 +458,40 @@ fail:
     clear_templates(&builder);
     while (depth != 0) Py_DECREF(stack[--depth].container);
     if (stack != local) PyMem_Free(stack);
-    return -1;
+    return NULL;
+}
+
+// Python can reject valid decimal integers over its configured digit
+// limit. Apply that policy to unselected values and missing paths too.
+// The selected range goes through the same converter in build_value.
+static int check_skipped(const char *src, const Token *nodes, size_t count, size_t start) {
+    for (size_t i = 0; i < count; ++i) {
+        const Token *t = nodes + i;
+        if (i == start) {
+            if (t->tag == BJ_ARRAY || t->tag == BJ_OBJECT || t->tag >= BJ_TEMPLATE)
+                i = (size_t)t->data - 1;
+        } else if (t->tag == BJ_BIG) {
+            PyObject *number = big_integer(src, t);
+            if (!number) return -1;
+            Py_DECREF(number);
+        }
+    }
+    return 0;
+}
+
+int32_t bj_build(uint64_t handle, const Token *nodes, size_t count,
+                 const uint8_t *text, size_t text_len, uint64_t start, uint8_t wide) {
+    (void)text_len;
+    Context *ctx = (Context *)(uintptr_t)handle;
+    if (start != 0) {
+        if (wide && check_skipped(ctx->src, nodes, count, (size_t)start) < 0) return -1;
+        if (start >= count) {
+            PyErr_SetString(PyExc_LookupError, "JSON path not found");
+            return -1;
+        }
+    }
+    ctx->result = build_value(ctx, nodes, count, (const char *)text, (size_t)start);
+    return ctx->result ? 1 : -1;
 }
 
 // Error positions in Blood are bytes. JSONDecodeError expects a character
@@ -416,7 +518,7 @@ int32_t bj_error(uint64_t handle, uint64_t at, const uint8_t *msg, size_t size) 
     return -1;
 }
 
-static PyObject *loads(PyObject *module, PyObject *obj) {
+static PyObject *decode(PyObject *module, PyObject *obj, const char *path, size_t path_len) {
     Context ctx = {.cache = PyModule_GetState(module)};
     PyObject *snapshot = NULL;
     if (PyUnicode_Check(obj)) {
@@ -445,8 +547,8 @@ static PyObject *loads(PyObject *module, PyObject *obj) {
     }
     // PyUnicode_AsUTF8AndSize returns strict UTF-8 or raises before here.
     // Buffers from all other sources must pass the Blood UTF-8 validator.
-    int32_t rc = bj_parse((uintptr_t)&ctx, (const uint8_t *)ctx.src,
-                          (size_t)ctx.len, ctx.unicode_input != NULL);
+    int32_t rc = bj_parse((uintptr_t)&ctx, (const uint8_t *)ctx.src, (size_t)ctx.len,
+                          ctx.unicode_input != NULL, (const uint8_t *)path, path_len);
     if (rc == 0) {
         // A trapped Blood export returns zero. Successful callbacks return
         // one, and Python errors are already set by callbacks returning -1.
@@ -460,7 +562,18 @@ static PyObject *loads(PyObject *module, PyObject *obj) {
     return ctx.result;
 }
 
+static PyObject *loads(PyObject *module, PyObject *obj) {
+    return decode(module, obj, "", 0);
+}
+
+static PyObject *extract(PyObject *module, PyObject *args) {
+    PyObject *data, *path;
+    if (!PyArg_ParseTuple(args, "OS:_extract", &data, &path)) return NULL;
+    return decode(module, data, PyBytes_AS_STRING(path), (size_t)PyBytes_GET_SIZE(path));
+}
+
 static PyMethodDef methods[] = {
+    {"_extract", extract, METH_VARARGS, NULL},
     {"loads", loads, METH_O, "loads(data, /)\n--\n\nDecode JSON from str or a UTF-8 buffer."},
     {"clear_key_cache", clear_key_cache, METH_NOARGS,
      "clear_key_cache()\n--\n\nRelease cached ASCII object names in this interpreter."},

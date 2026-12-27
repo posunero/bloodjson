@@ -52,7 +52,7 @@ priv fn bad_literal(s: [u8], i: u64) -> Error {
 }
 
 // Leave the cursor unchanged on a miss. The array loop can then resume
-// normal parsing for whitespace, a different type, or a syntax error.
+// normal parsing for a different type or a syntax error.
 @inline(always)
 priv fn literal(s: [u8], mut i: u64) -> u32 {
     // Compare four bytes for every literal. For the five-byte "false",
@@ -78,7 +78,15 @@ priv fn more_literals(src: [u8], mut at: u64, mut nodes: Vec<Token>) -> u32 {
     while i + 1 < src.len() && src[i] == ',' {
         let next = i + 1
         let tag = literal(src, mut next)
-        if tag == NO_LITERAL { break }
+        if tag == NO_LITERAL {
+            // Keep the compact case to one word comparison. Only retry
+            // after a miss that could be JSON whitespace.
+            if src[next] > ' ' { break }
+            next = space(src, next)
+            if next == src.len() { break }
+            tag = literal(src, mut next)
+            if tag == NO_LITERAL { break }
+        }
         nodes.push(Token { tag, size: 0, data: 0 })
         i = next
     }
@@ -86,17 +94,19 @@ priv fn more_literals(src: [u8], mut at: u64, mut nodes: Vec<Token>) -> u32 {
     (nodes.len() - start).to_u32()
 }
 
-// Keep compact numeric runs in one loop. A different type or whitespace
-// returns control to the ordinary separator and value checks.
+// Accept the same whitespace as the general loop after a comma. On a
+// change of type, leave the comma for the ordinary separator checks.
 @inline(never) @overflow(wrap)
-priv fn more_numbers(s: [u8], mut at: u64, mut nodes: Vec<Token>) -> u32 fails { Error } {
+priv fn more_numbers(s: [u8], mut at: u64, mut nodes: Vec<Token>, mut wide: bool) -> u32 fails { Error } {
     let start = nodes.len()
     let i = at
     while i + 1 < s.len() && s[i] == ',' {
-        let c = s[i + 1]
+        let next = space(s, i + 1)
+        if next == s.len() { break }
+        let c = s[next]
         if c != '-' && !digit(c) { break }
-        i += 1
-        nodes.push(number(s, mut i)?)
+        i = next
+        nodes.push(number(s, mut i, mut wide)?)
     }
     at = i
     (nodes.len() - start).to_u32()
@@ -190,6 +200,7 @@ pub fn parse_prevalidated_utf8(src: [u8]) -> Document from { src } fails { Error
     let nodes = Vec.with_capacity<Token>(capacity(src))
     let decoded = std.bytes.Bytes.new()
     let records = new_records(src.len())
+    let wide = false
     let parent = ROOT
     let depth: u64 = 0
     let count: u32 = 0
@@ -222,7 +233,7 @@ pub fn parse_prevalidated_utf8(src: [u8]) -> Document from { src } fails { Error
         } else {
             let t = match c {
                 '"' => string(src, mut i, mut decoded)?,
-                _ if c == '-' || digit(c) => number(src, mut i)?,
+                _ if c == '-' || digit(c) => number(src, mut i, mut wide)?,
                 _ => {
                     let tag = literal(src, mut i)
                     if tag == NO_LITERAL { fail bad_literal(src, i) }
@@ -235,7 +246,7 @@ pub fn parse_prevalidated_utf8(src: [u8]) -> Document from { src } fails { Error
                 if t.tag <= TRUE {
                     count += more_literals(src, mut i, mut nodes)
                 } else {
-                    count += more_numbers(src, mut i, mut nodes)?
+                    count += more_numbers(src, mut i, mut nodes, mut wide)?
                 }
             }
         }
@@ -246,7 +257,7 @@ pub fn parse_prevalidated_utf8(src: [u8]) -> Document from { src } fails { Error
             i = space(src, i)
             if parent == ROOT {
                 if i != src.len() { fail Error { at: i, reason: .Extra } }
-                return Document { src, nodes: move nodes, decoded: move decoded }
+                return Document { src, wide, nodes: move nodes, decoded: move decoded }
             }
             count += 1
             let header = nodes[parent]

@@ -6,15 +6,17 @@ the grammar, UTF-8, escapes, numbers and navigation. A small [Blood bridge](brid
 passes the finished document to a [C extension](python/native.c) that builds
 ordinary Python objects. Both interfaces use the same parser.
 
-On CPython 3.12.14, bloodjson 0.2.0 decoded Canada, CITM and Twitter
-with **17.2% higher throughput than orjson 3.13.0** across bytes and
-existing strings (geometric mean). Both decoders passed all 283 required
-JSONTestSuite cases. Results vary by workload.
+Version **0.3.0** adds `extract(data, path)` and improves handling of escaped
+text, repeated keys, and whitespace in arrays. The Blood and CPython
+decoders both pass all 283 required JSONTestSuite cases.
 
-See the [0.2.0 performance report](OPTIMIZATION.md) for the timings,
-orjson's four benchmark files, first-call costs, CPython 3.10–3.15 and
-comparisons with other decoders. The [first release comparison](COMPARISON.md)
-also covers lazy single-field access with simdjson.
+On CPython 3.12.14, full decoding of 19 held-out files averaged **5.1%
+higher throughput than 0.2.0** across bytes and text. Throughput was
+1.45× that of pysimdjson and 2.40× that of python-rapidjson. The average
+was within 1% of orjson, which won 25 of 38 cases. Results vary by input.
+See the [0.3.0 measurements](PERFORMANCE.md) for the per-file timings,
+controls and separate field lookup comparison. The [0.2.0 report](OPTIMIZATION.md)
+and [first release comparison](COMPARISON.md) preserve earlier results.
 
 ## Python
 
@@ -41,7 +43,7 @@ CPU-specific build, use `BLOOD_CPU=native python -m pip install .`. Set
 
 If you already have a wheel bundle for Linux x86-64 with glibc 2.34+, install
 from its extracted directory using
-`python -m pip install --no-index --find-links ./wheels bloodjson==0.2.0`.
+`python -m pip install --no-index --find-links ./wheels bloodjson==0.3.0`.
 
 ### Decode a document
 
@@ -75,6 +77,34 @@ except bloodjson.JSONDecodeError as error:
   raises `UnicodeEncodeError`.
 - This is a whole-document decoder. It has no encoder, streaming interface,
   custom hooks or optional `json.loads` keyword arguments. It holds the GIL.
+
+### Extract one field or subtree
+
+```python
+import bloodjson
+
+data = b'{"results":[{"name":"Ada","scores":[5,8,13]}],"page":1}'
+assert bloodjson.extract(data, ("results", 0, "name")) == "Ada"
+assert bloodjson.extract(data, ["results", 0, "scores"]) == [5, 8, 13]
+assert bloodjson.extract(data, ()) == bloodjson.loads(data)
+```
+
+`extract(data, path, /)` accepts the same document inputs as `loads`. Give it
+a tuple or list of exact `str` keys and nonnegative `int` indices. String keys
+are literal, so dots, slashes and numeric-looking names have no special
+meaning. A duplicate name selects its last value. An empty path selects
+the entire document.
+
+The parser checks the whole input and keeps its token array. Only the
+selected result needs a Python object tree. Python's integer digit limit
+still applies to skipped integers. A malformed document raises the same
+decoding errors even when the bad data follows the requested field.
+A valid document with no matching path raises `LookupError`. Negative
+indices raise `ValueError` and invalid path types, including boolean
+components, raise `TypeError`.
+
+For several lookups in one document, call `loads` once and index the
+result. Every call to `extract` parses its input again.
 
 ## Blood
 
@@ -127,9 +157,13 @@ fail with a `bloodjson.Error`. Its `at` is a **zero-based byte offset**, with
 | `as_f64()` | Optional binary64 value of any numeric node, possibly rounded |
 | `string_bytes()`, `as_str()` | Borrowed decoded bytes or owned valid UTF-8 text, respectively |
 
-Keep the input and document alive for the lifetime of their views. `get`
-and `at` scan siblings and skip entire subtrees in one step. Prefer
-`children()` when visiting all elements to avoid repeated scans.
+Keep the input and document alive for the lifetime of their views.
+`at` indexes a flat array directly when every child occupies one token.
+Otherwise `at` and `get` scan siblings and skip entire subtrees in one
+step. Prefer `children()` when visiting all elements. The document's
+`has_wide_integers()` flag reports integers outside the signed 64-bit range.
+`token_index()` gives the position of a value in `Document.tokens()` after
+following any reference to a previously validated object.
 
 ## Format and resource limits
 
@@ -166,17 +200,18 @@ blood lint
 blood test --release
 python -X dev -m unittest discover -s tests
 python -m unittest discover -s benchmarks
-python tools/differential.py --rounds 200000 --seed 8259
-python tools/stress.py --batches 4096 --seed 31415
+python tools/differential.py --rounds 250000 --seed 8259
+python tools/stress.py --batches 8192 --seed 31415
+python benchmarks/report_round3.py
 ```
 
 The Python tests include an [offline JSONTestSuite snapshot](tests/data/README.md),
 all Unicode scalars and isolated UTF-16 escape units, and independently constructed
 binary64 rounding boundaries. The stress test checks the scaling table,
 decimal pairs, repeated records and mutations of each input family. On Linux
-with Clang's sanitizer runtime installed, `bash tools/sanitize.sh 25000`
+with Clang's sanitizer runtime installed, `bash tools/sanitize.sh 30000`
 runs the Python tests and additional differential checks with instrumented
-native code. See [OPTIMIZATION.md](OPTIMIZATION.md) for the benchmark commands.
+native code. See [PERFORMANCE.md](PERFORMANCE.md) for the benchmark commands.
 
 ## License
 

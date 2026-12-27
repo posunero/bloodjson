@@ -1,4 +1,4 @@
-include workspace.blood BENCHMARKS.md COMPARISON.md OPTIMIZATION.md
+include workspace.blood BENCHMARKS.md COMPARISON.md OPTIMIZATION.md PERFORMANCE.md
 recursive-include core *.blood
 recursive-include bridge *.blood
 recursive-include example *.blood

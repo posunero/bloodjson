@@ -5,6 +5,7 @@ namespace bloodjson
 // byte comparison at the same depth can authorize reuse.
 priv const RECORD_DEPTH: u64 = 16
 priv const RECORD_SLOTS: u32 = 256
+priv const MIN_RECORD: u64 = 16
 
 @derive(Copy)
 priv struct Record { start: u32, length: u32, node: u32, depth: u32 }
@@ -31,8 +32,20 @@ priv fn new_records(n: u64) -> Records {
 // objects can have arbitrarily long common prefixes or collisions.
 @inline(always)
 priv fn bucket(prefix: [u8]) -> u64 {
+    // For short objects, avoid hashing the start of the next value.
+    // A brace inside a string or nested object can shorten this sample,
+    // but only equal_record can establish equality.
+    let a = (std.simd.u8x32.load(prefix, 0) == '}').bitmask()
+    let b = (std.simd.u8x32.load(prefix, 32) == '}').bitmask()
+    let braces = a.to_u64() | (b.to_u64() << 32)
     let bits: u64 = 0
-    for j in 0..8u64 { bits ^= std.bytes.load_u64_le(prefix, j * 8) }
+    if braces == 0 {
+        for j in 0..8u64 { bits ^= std.bytes.load_u64_le(prefix, j * 8) }
+    } else {
+        let last = std.num.max(MIN_RECORD, braces.trailing_zeros() + 1) - 8
+        bits = std.bytes.load_u64_le(prefix, 0) ^ std.bytes.load_u64_le(prefix, last)
+            ^ std.bytes.load_u64_le(prefix, last >> 1)
+    }
     (bits.wrapping_mul(0x9e3779b97f4a7c15) >> 56) & 254
 }
 
@@ -54,7 +67,9 @@ priv fn equal_record(a: [u8], b: [u8]) -> bool {
 @inline(never)
 priv fn repeated(mut r: Records, s: [u8], mut i: u64, depth: u64, mut nodes: Vec<Token>) -> bool {
     if i + 64 > s.len() {
-        r.open[depth] = Opening { start: i.to_u32(), bucket: 0 }
+        // No later object can have a full fingerprint window either.
+        // Stop recording even if the first object is near EOF.
+        r.budget = 0
         return false
     }
     if r.slots.len() == 0 {
@@ -67,7 +82,7 @@ priv fn repeated(mut r: Records, s: [u8], mut i: u64, depth: u64, mut nodes: Vec
         let saved = r.slots[k]
         let n = saved.length.to_u64()
         let start = saved.start.to_u64()
-        if n < 64 || saved.depth.to_u64() != depth || n > r.budget || i + n > s.len() { continue }
+        if n < MIN_RECORD || saved.depth.to_u64() != depth || n > r.budget || i + n > s.len() { continue }
         if s[i + n - 1] != '}' { continue }
         if !equal_record(s[start..start + n], s[i..i + n]) {
             // Successful comparisons consume input. Cap failed comparisons
@@ -99,7 +114,7 @@ priv fn repeated(mut r: Records, s: [u8], mut i: u64, depth: u64, mut nodes: Vec
 priv fn remember(mut r: Records, end: u64, depth: u64, node: u64) {
     let opened = r.open[depth]
     let n = end - opened.start.to_u64()
-    if n < 64 || n > 16384 { return }
+    if n < MIN_RECORD || n > 16384 { return }
     let slot = opened.bucket.to_u64()
     r.slots[slot + 1] = r.slots[slot]
     r.slots[slot] = Record {

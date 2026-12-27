@@ -19,10 +19,11 @@ priv const SURROGATE: u32 = 8
 priv const ARRAY: u32 = 9
 priv const OBJECT: u32 = 10
 priv const ASCII: u32 = 11
+priv const ESC_ASCII: u32 = 12
 // REFERENCE points backward to the first equivalent object. TEMPLATE + k
 // is an ordinary object header also saved in slot k by the Python binding.
-priv const REFERENCE: u32 = 12
-priv const TEMPLATE: u32 = 13
+priv const REFERENCE: u32 = 13
+priv const TEMPLATE: u32 = 14
 
 priv fn is_object(tag: u32) -> bool { tag == OBJECT || tag >= TEMPLATE }
 
@@ -31,11 +32,15 @@ pub struct Document {
     priv src: [u8]
     priv nodes: Vec<Token>
     priv decoded: std.bytes.Bytes
+    priv wide: bool
 }
 
 /// Low-level views for the native binding.
 pub fn Document.tokens(doc: Document) -> [Token] { doc.nodes.view_of() }
 pub fn Document.strings(doc: Document) -> [u8] { doc.decoded.view_of() }
+
+/// True if at least one integer falls outside the signed 64-bit range.
+pub fn Document.has_wide_integers(doc: Document) -> bool { doc.wide }
 
 @derive(Copy, Eq, Show)
 pub enum Kind { Null, Bool, Integer, Float, String, Array, Object }
@@ -52,6 +57,9 @@ pub struct Value {
 pub fn Document.root(doc: Document) -> Value {
     Value { src: doc.src, nodes: doc.tokens(), decoded: doc.strings(), i: 0 }
 }
+
+/// Index in Document.tokens() for native bindings, after following references.
+pub fn Value.token_index(v: Value) -> u64 { v.i }
 
 pub fn Value.kind(v: Value) -> Kind {
     match v.nodes[v.i].tag {
@@ -110,7 +118,7 @@ pub fn Value.string_bytes(v: Value) -> Option<[u8]> {
     let end = t.data + t.size.to_u64()
     match t.tag {
         STRING | ASCII => .Some(v.src[t.data..end]),
-        ESCAPED | SURROGATE => .Some(v.decoded[t.data..end]),
+        ESCAPED | SURROGATE | ESC_ASCII => .Some(v.decoded[t.data..end]),
         _ => .None
     }
 }
@@ -160,6 +168,9 @@ pub fn Value.at(v: Value, index: u64) -> Option<Value> {
     let t = v.nodes[v.i]
     if t.tag != ARRAY || index >= t.size.to_u64() { return .None }
     let i = v.i + 1
+    // In a flat array every element occupies exactly one token. This
+    // includes empty containers and references to earlier objects.
+    if t.data == i + t.size.to_u64() { return .Some(value_at(v, i + index)) }
     for _ in 0..index { i = sibling(v.nodes[i], i) }
     .Some(value_at(v, i))
 }
@@ -173,7 +184,7 @@ pub fn Value.get(v: Value, key: [u8]) -> Option<Value> from { v } {
     while i < end {
         let name = Value { i, ..v }
         i += 1
-        if std.bytes.cmp(name.string_bytes()?, key) == .Equal { found = i }
+        if std.bytes.eq(name.string_bytes()?, key) { found = i }
         i = sibling(v.nodes[i], i)
     }
     if found == end { .None } else { .Some(value_at(v, found)) }

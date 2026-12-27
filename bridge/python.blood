@@ -3,17 +3,41 @@ namespace pybridge
 // The C adapter owns the input and all Python references. Both callbacks
 // consume their slices synchronously, before the Blood document is freed.
 extern service Python {
-    fn build(context: u64, nodes: [bloodjson.Token], decoded: [u8]) -> i32 = "bj_build"
+    fn build(context: u64, nodes: [bloodjson.Token], decoded: [u8], start: u64, wide: u8) -> i32 = "bj_build"
     fn error(context: u64, at: u64, message: [u8]) -> i32 = "bj_error"
 }
 
+// The private Python wrapper encodes each path component as a byte tag
+// followed by a little-endian index or a byte count and a WTF-8 name.
+// Check lengths even when called outside the wrapper.
+priv fn locate(root: bloodjson.Value, path: [u8]) -> Option<u64> {
+    let value = root
+    let i: u64 = 0
+    while i < path.len() {
+        if path.len() - i < 9 { return .None }
+        let tag = path[i]
+        let n = std.bytes.load_u64_le(path, i + 1)
+        i += 9
+        if tag == 1 {
+            value = value.at(n)?
+        } else {
+            if tag != 0 || n > path.len() - i { return .None }
+            value = value.get(path[i..i + n])?
+            i += n
+        }
+    }
+    .Some(value.token_index())
+}
+
 @export("bj_parse")
-pub fn parse(context: u64, src: [u8], is_text: u8) -> i32 needs { Python } {
+pub fn parse(context: u64, src: [u8], is_text: u8, path: [u8]) -> i32 needs { Python } {
     let doc = try {
         if is_text == 1 { bloodjson.parse_prevalidated_utf8(src)? }
         else { bloodjson.parse(src)? }
     } catch {
         e => return Python.error(context, e.at, e.message())
     }
-    Python.build(context, doc.tokens(), doc.strings())
+    // A missing path still passes through Python's integer limit check.
+    let start = if path.len() == 0 { 0u64 } else { locate(doc.root(), path) ?? doc.tokens().len() }
+    Python.build(context, doc.tokens(), doc.strings(), start, if doc.has_wide_integers() { 1 } else { 0 })
 }

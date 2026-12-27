@@ -1,0 +1,134 @@
+namespace bloodjson
+
+test "escape tables reject every other byte and preserve exact offsets" {
+    let data: [u8] = "\"\\n\""
+    let input = data.to_vec()
+    for c in 0..128u64 {
+        input[2] = c.to_u8()
+        let ok = match input[2] {
+            '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => true,
+            _ => false
+        }
+        assert (try parse(input)).is_ok() == ok
+    }
+    let raw: [u8] = "\"\\uA2b3\""
+    let unit = raw.to_vec()
+    for i in 3..7u64 {
+        let original = unit[i]
+        for c in 0..128u64 {
+            unit[i] = c.to_u8()
+            if digit(unit[i]) || (unit[i] >= 'a' && unit[i] <= 'f')
+                || (unit[i] >= 'A' && unit[i] <= 'F') {
+                assert (try parse(unit)).is_ok()
+            } else {
+                let .Err(e) = try parse(unit) else { assert false; return }
+                assert e.reason == .Hex
+                assert e.at == i
+            }
+        }
+        unit[i] = original
+    }
+    for n in 3..7u64 {
+        let .Err(e) = try parse(raw[..n]) else { assert false; return }
+        assert e.reason == .Hex
+        assert e.at == n
+    }
+}
+
+test "escaped ASCII tags apply only to wholly ASCII output" {
+    let data = r#"["a\u007fb\n","\u0080","é\n","\t💧","\uD800","\ud83c\udf0e","\u0000"]"#
+    let doc = parse(data)?
+    let tags: [u32; 7] = [ESC_ASCII, ESCAPED, ESCAPED, ESCAPED, SURROGATE, ESCAPED, ESC_ASCII]
+    let root = doc.root()
+    for i in 0..7u64 {
+        let .Some(v) = root.at(i) else { assert false; return }
+        assert v.token_index() == i + 1
+        assert doc.tokens()[v.token_index()].tag == tags[i]
+        let .Some(bytes) = v.string_bytes() else { assert false; return }
+        if tags[i] == ESC_ASCII {
+            for b in bytes { assert b < 128 }
+        }
+    }
+}
+
+test "array runs leave invalid separators and transitions to the parser" {
+    let src: [u8] = "[true, false, null, 0, -1, 2.5, [], {}, \"s\"]"
+    let data = src.to_vec()
+    for i in 1..src.len() {
+        if src[i] != ' ' { continue }
+        for c in 0..33u64 {
+            data[i] = c.to_u8()
+            let whitespace = c == 9 || c == 10 || c == 13 || c == 32
+            assert (try parse(data)).is_ok() == whitespace
+        }
+        data[i] = ' '
+    }
+    let arr = parse("[1,{},[],false,1.5,null]")?
+    for i in 0..6u64 {
+        let .Some(x) = arr.root().at(i) else { assert false; return }
+        assert x.token_index() == i + 1
+    }
+    assert arr.root().at(6).is_none()
+    assert arr.root().at(std.u64.MAX).is_none()
+}
+
+test "four digit batches never consume a delimiter or invalid integer" {
+    let raw: [u8] = "12345678912345678"
+    let input = raw.to_vec()
+    for pos in 1..raw.len() - 1 {
+        for i in 0..128u64 {
+            let c = i.to_u8()
+            input[pos] = c
+            let ok = digit(c) || c == '.' || c == 'e' || c == 'E'
+            assert (try parse(input)).is_ok() == ok
+        }
+        input[pos] = raw[pos]
+    }
+    for bad in ["01234", "-01234", "1234x", "12345.", "12345e+", "123456789z"] {
+        assert (try parse(bad)).is_err()
+    }
+}
+
+test "short record sampling treats embedded braces as hints" {
+    let data = std.bytes.Bytes.new()
+    data.push_byte('[')
+    for _ in 0..80u64 {
+        data.push_str(r#"{"a":"}","v":[1]},{"a":"}","v":[2]},"#)
+    }
+    data.push_str("null]")
+    let doc = parse(data)?
+    let seen: u64 = 0
+    for t in doc.tokens() {
+        if t.tag == REFERENCE { seen += 1 }
+    }
+    assert seen > 100
+    let values = doc.root().children()
+    for i in 0..160u64 {
+        let .Some(row) = values.next() else { assert false; return }
+        let .Some(v) = row.get("v") else { assert false; return }
+        let .Some(n) = v.at(0) else { assert false; return }
+        assert n.as_u64() == .Some(1 + i % 2)
+    }
+    let .Some(tail) = values.next() else { assert false; return }
+    assert tail.kind() == .Null
+    assert values.next().is_none()
+}
+
+test "first object in the final partial record window" {
+    let data = std.bytes.Bytes.new()
+    data.resize(2200, ' ')
+    data.push_str(r#"{"text":"0123456789"}"#)
+    let doc = parse(data)?
+    let .Some(text) = doc.root().get("text") else { assert false; return }
+    assert text.as_str() == .Some("0123456789")
+}
+
+test "wide integer flag includes compact and spaced runs but excludes real numbers" {
+    let small = parse("[-9223372036854775808,9223372036854775807,123456789012345678901e-3]")?
+    assert !small.has_wide_integers()
+    for data in ["9223372036854775808", "[1,-9223372036854775809,2]",
+                 "[0, 18446744073709551617, 0]", "{\"discard\":99999999999999999999,\"discard\":1}"] {
+        let doc = parse(data)?
+        assert doc.has_wide_integers()
+    }
+}
