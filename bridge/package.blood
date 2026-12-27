@@ -1,0 +1,6 @@
+Package {
+    name: "pybridge"
+    version: "0.1.0"
+    deps: [Dep { name: "bloodjson" }]
+    ffi: Ffi { symbols: ["bj_parse", "bj_build", "bj_error"] }
+}

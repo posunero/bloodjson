@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bloodjson"
+version = "0.1.0"
+description = "An RFC 8259 JSON decoder written in Blood with CPython bindings"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "licenses/blood/*"]
+requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Software Development :: Libraries",
+]
+
+[project.urls]
+Repository = "https://github.com/posunero/bloodjson"
+Issues = "https://github.com/posunero/bloodjson/issues"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+packages = ["bloodjson"]
+
+[tool.setuptools.package-data]
+bloodjson = ["*.pyi", "py.typed"]

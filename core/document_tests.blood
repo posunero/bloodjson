@@ -1,0 +1,88 @@
+namespace bloodjson
+
+test "navigate nested objects and arrays" {
+    let doc = parse(r#"{"name":"ABC", "n":[1, ["done"], -3], "name":"A\u0042"}"#)?
+    let root = doc.root()
+    assert root.kind() == .Object
+    assert root.len() == .Some(3)
+    assert root.at(0).is_none()
+    assert root.get("unknown").is_none()
+    let .Some(name) = root.get("name") else { assert false; return }
+    assert name.as_str() == .Some("AB")
+    let .Some(arr) = root.get("n") else { assert false; return }
+    assert arr.kind() == .Array
+    assert arr.len() == .Some(3)
+    let .Some(item) = arr.at(2) else { assert false; return }
+    assert item.as_i64() == .Some(-3)
+    assert arr.at(3).is_none()
+}
+
+test "scalar and container types" {
+    let doc = parse(r#"[null,true,false,1.25,{},[]]"#)?
+    let it = doc.root().children()
+    let .Some(n) = it.next() else { assert false; return }
+    assert n.kind() == .Null
+    let .Some(t) = it.next() else { assert false; return }
+    assert t.as_bool() == .Some(true)
+    let .Some(f) = it.next() else { assert false; return }
+    assert f.as_bool() == .Some(false)
+    let .Some(x) = it.next() else { assert false; return }
+    assert x.as_f64() == .Some(1.25)
+    let .Some(obj) = it.next() else { assert false; return }
+    assert obj.kind() == .Object
+    let .Some(arr) = it.next() else { assert false; return }
+    assert arr.kind() == .Array
+    assert it.next().is_none()
+}
+
+test "iterate one level, preserving key order and duplicates" {
+    let doc = parse(r#"{"a":[1,2],"b":{"nested":3},"a":4}"#)?
+    let names: Vec<str> = []
+    let n: u64 = 0
+    let it = doc.root().children()
+    while it.next() is .Some(item) {
+        if n % 2 == 0 { names.push(item.as_str() ?? "") }
+        n += 1
+    }
+    assert n == 6
+    assert names == ["a", "b", "a"]
+}
+
+test "integer limits and decimal spelling" {
+    let min = parse("-9223372036854775808")?
+    let max = parse("9223372036854775807")?
+    assert min.root().as_i64() == .Some(std.i64.MIN)
+    assert max.root().as_i64() == .Some(std.i64.MAX)
+    let wide = parse("9223372036854775808")?
+    assert wide.root().kind() == .Integer
+    assert wide.root().as_i64().is_none()
+    let .Some(digits) = wide.root().big_integer() else { assert false; return }
+    assert std.bytes.cmp(digits, "9223372036854775808") == .Equal
+    assert wide.root().as_f64() == .Some(9223372036854775808.0)
+}
+
+test "scalar type mismatch does not coerce" {
+    let doc = parse("false")?
+    let v = doc.root()
+    assert v.kind() == .Bool
+    assert v.as_bool() == .Some(false)
+    assert v.as_i64().is_none()
+    assert v.as_f64().is_none()
+    assert v.as_str().is_none()
+    assert v.len().is_none()
+    assert v.get("x").is_none()
+    assert v.at(0).is_none()
+    let it = v.children()
+    assert it.next().is_none()
+}
+
+test "unsigned integers use the full 64-bit range" {
+    let max = parse("18446744073709551615")?
+    assert max.root().as_u64() == .Some(std.u64.MAX)
+    let above = parse("18446744073709551616")?
+    assert above.root().as_u64().is_none()
+    let negative = parse("-1")?
+    assert negative.root().as_u64().is_none()
+    let zero = parse("0")?
+    assert zero.root().as_u64() == .Some(0)
+}

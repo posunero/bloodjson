@@ -1,0 +1,177 @@
+namespace bloodjson
+
+pub const MAX_DEPTH: u64 = 1024
+priv const ROOT: u64 = std.u64.MAX
+priv const NO_LITERAL: u32 = std.u32.MAX
+
+@inline(always)
+priv fn space(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i < s.len() && s[i] <= ' ' {
+        let c = s[i]
+        if c != ' ' && c != '\r' && c != '\n' && c != '\t' { break }
+        i += 1
+    }
+    i
+}
+
+@cold
+priv fn bad_literal(s: [u8], i: u64) -> Error {
+    let word = match s[i] {
+        't' => "true",
+        'n' => "null",
+        'f' => "false",
+        _ => return Error { at: i, reason: .Value }
+    }
+    let n = std.bytes.common_prefix_len(s[i..], word)
+    Error { at: i + n, reason: .Literal }
+}
+
+// Leave the cursor unchanged on a miss. The array loop can then resume
+// normal parsing for whitespace, a different type, or a syntax error.
+@inline(always)
+priv fn literal(s: [u8], mut i: u64) -> u32 {
+    // Compare four bytes for every literal. For the five-byte "false",
+    // the first byte has already matched, so compare its last four.
+    let first = s[i]
+    let start = if first == 'f' { i + 1 } else { i }
+    let expected = if first == 'f' { std.bytes.load_u32_le("alse", 0) }
+        else if first == 't' { std.bytes.load_u32_le("true", 0) }
+        else { std.bytes.load_u32_le("null", 0) }
+    if start + 4 > s.len() || std.bytes.load_u32_le(s, start) != expected {
+        return NO_LITERAL
+    }
+    i = start + 4
+    if first == 'f' { FALSE } else if first == 't' { TRUE } else { NULL }
+}
+
+// Consecutive array literals need no tree navigation. Only consume the
+// comma after confirming a complete literal follows it.
+@inline(never)
+priv fn more_literals(src: [u8], mut at: u64, mut nodes: Vec<Token>) -> u32 {
+    let start = nodes.len()
+    let i = at
+    while i + 1 < src.len() && src[i] == ',' {
+        let next = i + 1
+        let tag = literal(src, mut next)
+        if tag == NO_LITERAL { break }
+        nodes.push(Token { tag, size: 0, data: 0 })
+        i = next
+    }
+    at = i
+    (nodes.len() - start).to_u32()
+}
+
+// Estimate the node count from a fixed prefix. Counting delimiters inside
+// strings is harmless here. This hint never affects syntax or array sizes.
+priv fn capacity(src: [u8]) -> u64 {
+    let n = src.len()
+    if n < 2048 { return n / 5 + 3 }
+    let count: u64 = 0
+    for j in 0..32u64 {
+        let b = std.simd.u8x32.load(src, j * 32)
+        count += ((b == ',') | (b == ':') | (b == '[') | (b == '{')).bitmask().popcount().to_u64()
+    }
+    // Sample 1024 bytes, add 1/7 slack for variable-length records, and
+    // cap the initial allocation at 4 MiB (262144 16-byte records).
+    std.num.min(262144u64, std.num.min(n / 2 + 1, count * n / 896 + 8))
+}
+
+@inline
+priv fn member(s: [u8], mut i: u64, mut nodes: Vec<Token>, mut decoded: std.bytes.Bytes) fails { Error } {
+    if i >= s.len() || s[i] != '"' { fail Error { at: i, reason: .Key } }
+    nodes.push(string(s, mut i, mut decoded)?)
+    i = space(s, i)
+    if i >= s.len() || s[i] != ':' { fail Error { at: i, reason: .Colon } }
+    i = space(s, i + 1)
+}
+
+/// Validate the input as UTF-8 and parse exactly one RFC 8259 value.
+pub fn parse(src: [u8]) -> Document from { src } fails { Error } {
+    if src.len() > std.u32.MAX.to_u64() { fail Error { at: 0, reason: .TooLong } }
+    validate_utf8(src)?
+    parse_prevalidated_utf8(src)?
+}
+
+/// A Blood str already guarantees valid UTF-8.
+pub fn parse_text(src: str) -> Document from { src } fails { Error } {
+    parse_prevalidated_utf8(src)?
+}
+
+/// Low-level binding entry for text already encoded as valid UTF-8. For
+/// arbitrary bytes use parse, which also verifies the character encoding.
+/// Container headers double as a stack during parsing, so depth has no
+/// effect on the machine stack.
+pub fn parse_prevalidated_utf8(src: [u8]) -> Document from { src } fails { Error } {
+    if src.len() > std.u32.MAX.to_u64() { fail Error { at: 0, reason: .TooLong } }
+    let nodes = Vec.with_capacity<Token>(capacity(src))
+    let decoded = std.bytes.Bytes.new()
+    let parent = ROOT
+    let depth: u64 = 0
+    let count: u32 = 0
+    let i = space(src, 0)
+    loop {
+        if i >= src.len() { fail Error { at: i, reason: .Value } }
+        let c = src[i]
+        if c == '[' || c == '{' {
+            if depth >= MAX_DEPTH { fail Error { at: i, reason: .TooDeep } }
+            let tag = if c == '[' { ARRAY } else { OBJECT }
+            let index = nodes.len()
+            i = space(src, i + 1)
+            if i < src.len() && src[i] == (if tag == ARRAY { ']' } else { '}' }) {
+                nodes.push(Token { tag, size: 0, data: index + 1 })
+                i += 1
+            } else {
+                // Keep the enclosing container and count in this header until close.
+                nodes.push(Token { tag, size: count, data: parent })
+                parent = index
+                count = 0
+                depth += 1
+                if tag == OBJECT { member(src, mut i, mut nodes, mut decoded)? }
+                continue
+            }
+        } else {
+            let t = match c {
+                '"' => string(src, mut i, mut decoded)?,
+                _ if c == '-' || digit(c) => number(src, mut i)?,
+                _ => {
+                    let tag = literal(src, mut i)
+                    if tag == NO_LITERAL { fail bad_literal(src, i) }
+                    Token { tag, size: 0, data: 0 }
+                }
+            }
+            nodes.push(t)
+
+            if t.tag <= TRUE && parent != ROOT && nodes[parent].tag == ARRAY {
+                count += more_literals(src, mut i, mut nodes)
+            }
+        }
+
+        // One completed value. Close as many parents as possible, then
+        // either require another value after a comma, or require EOF.
+        loop {
+            i = space(src, i)
+            if parent == ROOT {
+                if i != src.len() { fail Error { at: i, reason: .Extra } }
+                return Document { src, nodes: move nodes, decoded: move decoded }
+            }
+            count += 1
+            let header = nodes[parent]
+            let object = header.tag == OBJECT
+            if i < src.len() && src[i] == ',' {
+                i = space(src, i + 1)
+                if object { member(src, mut i, mut nodes, mut decoded)? }
+                break
+            }
+            if i >= src.len() || src[i] != (if object { '}' } else { ']' }) {
+                fail Error { at: i, reason: if object { .ObjectEnd } else { .ArrayEnd } }
+            }
+            let end = nodes.len()
+            nodes[parent] = Token { tag: header.tag, size: count, data: end }
+            parent = header.data
+            count = header.size
+            depth -= 1
+            i += 1
+        }
+    }
+}

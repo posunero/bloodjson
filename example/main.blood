@@ -1,0 +1,18 @@
+namespace example
+
+/// Read one document from standard input and print its root type and size.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let src = std.sys.Stdio.read_all_bytes(std.u32.MAX.to_u64())?
+        let doc = bloodjson.parse(src) catch {
+            e => {
+                std.sys.Stdio.eprintln("byte ${e.at}: ${e.message()}")
+                return 1
+            }
+        }
+        let root = doc.root()
+        let summary = if root.len() is .Some(n) { "${root.kind()} ($n)" } else { "${root.kind()}" }
+        std.sys.Stdio.write_out("$summary\n")?
+        0
+    }
+}

@@ -1,0 +1,126 @@
+namespace bloodjson
+
+@inline(always)
+priv fn run_end(s: [u8], start: u64) -> (u64, bool) {
+    let high: u32 = 0
+    let i = start
+    // Quotes, escapes, and raw control bytes are the only stopping points.
+    // A full vector must fit in the input, even for a one-byte string.
+    while i + 32 <= s.len() {
+        let bytes = std.simd.u8x32.load(s, i)
+        let mask = ((bytes == '"') | (bytes == '\\') | (bytes < 32u8)).bitmask()
+        let non_ascii = (bytes >= 128u8).bitmask()
+        if mask != 0 {
+            // Only include lanes before the first stopping byte.
+            let bit = mask & 0u32.wrapping_sub(mask)
+            high = high | (non_ascii & (bit - 1))
+            return (i + mask.trailing_zeros().to_u64(), high == 0)
+        }
+        high = high | non_ascii
+        i += 32
+    }
+    while i < s.len() {
+        let c = s[i]
+        if c == '"' || c == '\\' || c < 32 { break }
+        high = high | (c.to_u32() & 128)
+        i += 1
+    }
+    (i, high == 0)
+}
+
+priv fn hex_unit(s: [u8], i: u64) -> u32 fails { Error } {
+    let value: u32 = 0
+    for j in i..i + 4 {
+        if j >= s.len() { fail Error { at: j, reason: .Hex } }
+        let c = s[j]
+        let lower: u8 = c | 32
+        let nibble = if digit(c) { c - '0' }
+            else if lower >= 'a' && lower <= 'f' { lower - 'a' + 10 }
+            else { fail Error { at: j, reason: .Hex } }
+        value = (value << 4) | nibble.to_u32()
+    }
+    value
+}
+
+// The raw input is checked as strict UTF-8. Only an explicit isolated
+// \uXXXX escape can reach this encoder with a surrogate code point.
+priv fn put_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+        return
+    }
+    if cp < 0x800 {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+    } else {
+        if cp < 0x10000 {
+            out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        } else {
+            out.push_byte((0xf0 | (cp >> 18)).to_u8())
+            out.push_byte((0x80 | ((cp >> 12) & 63)).to_u8())
+        }
+        out.push_byte((0x80 | ((cp >> 6) & 63)).to_u8())
+    }
+    out.push_byte((0x80 | (cp & 63)).to_u8())
+}
+
+@inline(never)
+priv fn escaped_string(s: [u8], mut at: u64, slash: u64, mut out: std.bytes.Bytes) -> Token fails { Error } {
+    let base = out.len()
+    let i = slash
+    let start = at + 1
+    let tag = ESCAPED
+    while i < s.len() {
+        if i > start { out.push_bytes(s[start..i]) }
+        if s[i] == '"' {
+            at = i + 1
+            return Token { tag, data: base, size: (out.len() - base).to_u32() }
+        }
+        if s[i] != '\\' { fail Error { at: i, reason: .Control } }
+        i += 1
+        if i == s.len() { fail Error { at: i, reason: .Escape } }
+        let c = s[i]
+        i += 1
+        match c {
+            '"' | '\\' | '/' => out.push_byte(c),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            'n' => out.push_byte('\n'),
+            'r' => out.push_byte('\r'),
+            't' => out.push_byte('\t'),
+            'u' => {
+                let cp = hex_unit(s, i)?
+                i += 4
+                if cp >= 0xd800 && cp <= 0xdbff && i + 2 <= s.len() && s[i] == '\\' && s[i + 1] == 'u' {
+                    let low = hex_unit(s, i + 2)?
+                    if low >= 0xdc00 && low <= 0xdfff {
+                        cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00)
+                        i += 6
+                    }
+                }
+                if cp >= 0xd800 && cp <= 0xdfff { tag = SURROGATE }
+                put_codepoint(mut out, cp)
+            },
+            _ => fail Error { at: i - 1, reason: .Escape }
+        }
+        start = i
+        // Consecutive escapes and the closing quote are common here.
+        // Avoid a fresh vector load if there is no plain text to skip.
+        if i < s.len() && s[i] != '\\' && s[i] != '"' {
+            i = run_end(s, i).0
+        }
+    }
+    fail Error { at: i, reason: .StringEnd }
+}
+
+@inline(always)
+priv fn string(s: [u8], mut at: u64, mut out: std.bytes.Bytes) -> Token fails { Error } {
+    let start = at + 1
+    let (i, ascii) = run_end(s, start)
+    if i == s.len() { fail Error { at: i, reason: .StringEnd } }
+    if s[i] == '"' {
+        at = i + 1
+        return Token { tag: if ascii { ASCII } else { STRING }, size: (i - start).to_u32(), data: start }
+    }
+    if s[i] == '\\' { return escaped_string(s, mut at, i, mut out)? }
+    fail Error { at: i, reason: .Control }
+}

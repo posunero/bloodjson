@@ -1,0 +1,9 @@
+include workspace.blood BENCHMARKS.md COMPARISON.md
+recursive-include core *.blood
+recursive-include bridge *.blood
+recursive-include example *.blood
+include python/native.c
+recursive-include tests *.py *.zip *.txt *.md
+recursive-include benchmarks *.py *.txt *.json *.zip
+recursive-include tools *.py *.sh
+recursive-include licenses *

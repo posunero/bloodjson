@@ -1,0 +1,52 @@
+namespace bloodjson
+
+// The fast path may defer to std, but must never certify invalid bytes.
+priv fn agrees(data: [u8]) -> bool {
+    let valid = std.bytes.is_valid_utf8(data)
+    if fast_utf8(data) { return valid }
+    (try validate_utf8(data)).is_ok() == valid
+}
+
+test "UTF-8 fast path finds incomplete and invalid sequences in every lane" {
+    let data = Vec.filled<u8>(169, 'a')
+    for i in 0..64u64 {
+        for cp in ["¢", "€", "🌎", "ࠀ", "퟿", "", "𐀀", "􏿿"] {
+            let raw: [u8] = cp
+            for j in 0..raw.len() { data[i + j] = raw[j] }
+            assert fast_utf8(data)
+            for j in 0..raw.len() {
+                for c in 0..256u64 {
+                    data[i + j] = c.to_u8()
+                    assert agrees(data)
+                }
+                data[i + j] = raw[j]
+            }
+            for j in 0..raw.len() { data[i + j] = 'a' }
+        }
+    }
+}
+
+test "UTF-8 check covers every byte pair across blocks" {
+    let data = Vec.filled<u8>(137, 'x')
+    for pos in [0u64, 1u64, 2u64, 31u64, 64u64, 134u64, 135u64] {
+        for pair in 0..65536u64 {
+            data[pos] = (pair >> 8).to_u8()
+            data[pos + 1] = pair.to_u8()
+            assert agrees(data)
+        }
+        data[pos] = 'x'
+        data[pos + 1] = 'x'
+    }
+}
+
+test "malformed UTF-8 after a correct multibyte prefix" {
+    let input = std.bytes.Bytes.new()
+    input.push_str("é🦀😀")
+    for _ in 0..60u64 { input.push_str("aç") }
+    for n in 0..96u64 {
+        let data = input.view_of().to_vec()
+        data[10 + n] = 0xfe
+        assert !fast_utf8(data)
+        assert (try validate_utf8(data)).is_err()
+    }
+}

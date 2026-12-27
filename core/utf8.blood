@@ -1,0 +1,47 @@
+namespace bloodjson
+
+// Every continuation byte has a lead one, two or three bytes back. Check
+// this in overlapping windows so even a sequence straddling a block is
+// handled without a scalar loop. The four exceptional second-byte ranges
+// rule out overlong forms, surrogate code points and values over U+10FFFF.
+@inline(always)
+priv fn valid_block(s: [u8], i: u64) -> bool {
+    let b = std.simd.u8x32.load(s, i)
+    // A scalar ASCII boundary and 32 further ASCII bytes cannot
+    // introduce an incomplete sequence after a validated prefix.
+    if (b >= 0x80u8).bitmask() == 0 && s[i - 1] < 0x80 { return true }
+    let prev = std.simd.u8x32.load(s, i - 1)
+    let two = std.simd.u8x32.load(s, i - 2)
+    let three = std.simd.u8x32.load(s, i - 3)
+    let cont = (b >= 0x80u8) & (b < 0xc0u8)
+    let required = (prev >= 0xc0u8) | (two >= 0xe0u8) | (three >= 0xf0u8)
+    let bad_lead = ((b >= 0xc0u8) & (b < 0xc2u8)) | (b > 0xf4u8)
+    let bad_pair = ((prev == 0xe0u8) & (b < 0xa0u8))
+        | ((prev == 0xedu8) & (b >= 0xa0u8))
+        | ((prev == 0xf0u8) & (b < 0x90u8))
+        | ((prev == 0xf4u8) & (b >= 0x90u8))
+    ((cont ^ required) | bad_lead | bad_pair).bitmask() == 0
+}
+
+// A final ASCII byte guarantees that no lead is awaiting continuation.
+// Let std provide exact error offsets, including for truncated input.
+priv fn fast_utf8(s: [u8]) -> bool {
+    let n = s.len()
+    if n < 128 || s[n - 1] >= 128 { return false }
+    let i = std.bytes.find_non_ascii(s, 0, n)
+    if i == n { return true }
+    while i < 3 { i += std.bytes.utf8_step(s, i) ?? return false }
+    loop {
+        i = std.num.min(i, n - 32)
+        if !valid_block(s, i) { return false }
+        if i + 32 == n { return true }
+        i += 32
+    }
+}
+
+priv fn validate_utf8(s: [u8]) fails { Error } {
+    if fast_utf8(s) { return }
+    std.bytes.validate_utf8(s) catch {
+        std.Malformed { at } => fail Error { at, reason: .Utf8 }
+    }
+}

@@ -1,0 +1,15 @@
+.blood/
+build/
+dist/
+*.o
+*.a
+*.so
+*.egg-info/
+*.py[cod]
+__pycache__/
+.venv/
+.pytest_cache/
+.hypothesis/
+.ruff_cache/
+.mypy_cache/
+.DS_Store

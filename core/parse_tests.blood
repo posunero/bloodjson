@@ -1,0 +1,115 @@
+namespace bloodjson
+
+test "parse text borrows the original UTF-8 and still checks JSON syntax" {
+    let text = r#"{"λ":"🦋","é":42}"#
+    let doc = parse_text(text)?
+    let .Some(value) = doc.root().get("λ") else { assert false; return }
+    assert value.as_str() == .Some("🦋")
+    let .Err(err) = try parse_text(r#"["λ",]"#) else { assert false; return }
+    assert err.at == 6
+    assert err.reason == .Value
+}
+
+test "only one value and only JSON whitespace" {
+    let doc = parse(" \n\t\r true \r\n")?
+    assert doc.root().as_bool() == .Some(true)
+    for bad in ["", " ", "[", "]", "{}", "[]"] {
+        let pair = "$bad false true"
+        assert (try parse(pair)).is_err()
+    }
+    for bad in ["0 0", "1.0e", "fnull", "ftrue", "alse", "True", "NULL", "truth", "fal", "ffalse", "nulla"] {
+        assert (try parse(bad)).is_err()
+    }
+}
+
+test "error reason and byte offset" {
+    let .Err(err) = try parse(r#"["λ",]"#) else { assert false; return }
+    assert err.at == 6
+    assert err.reason == .Value
+    let .Err(err2) = try parse(r#"{"foo" false}"#) else { assert false; return }
+    assert err2.at == 7
+    assert err2.reason == .Colon
+    let .Err(err3) = try parse("nulf") else { assert false; return }
+    assert err3.at == 3
+    assert err3.reason == .Literal
+}
+
+test "no trailing separators, implicit values, comments or bare keys" {
+    for text in ["", "[", "{", "[1,]", "[,1]", "[1 2]", "[}", "{]", "{x:0}", "/*comment*/null",
+                 r#"{"k":}"#, r#"{"k":1,}"#, r#"{"k":1 "m":2}"#, r#"{'k':2}"#] {
+        assert (try parse(text)).is_err()
+    }
+}
+
+test "numbers follow RFC 8259, including signed zero" {
+    for bad in ["+1", "01", "-01.0", ".1", "-.1", "1.", "-1.e2", "1e+", "1E-", "1e--1", "0x1", "NaN", "Infinity", "-Infinity"] {
+        assert (try parse(bad)).is_err()
+    }
+    for text in ["-0.0", "-0E+1", "-1e-900"] {
+        let doc = parse(text)?
+        let .Some(n) = doc.root().as_f64() else { assert false; return }
+        assert n.to_bits() == 0x8000_0000_0000_0000u64
+    }
+    let doc = parse("1.25e-1")?
+    assert doc.root().as_f64() == .Some(0.125)
+}
+
+test "escaped controls and UTF-16 combine while isolated surrogates remain recoverable" {
+    let doc = parse(r#""\\\"\t\r\n\/\u0041\u00e9\uD83D\uDE03""#)?
+    assert doc.root().as_str() == .Some("\\\"\t\r\n/Aé😃")
+    let lone = parse(r#""\uDEAD""#)?
+    assert lone.root().as_str().is_none()
+    let .Some(b) = lone.root().string_bytes() else { assert false; return }
+    assert std.bytes.cmp(b, [0xed, 0xba, 0xad]) == .Equal
+    let raw: [u8; 5] = ['"', 0xed, 0xba, 0xad, '"']
+    let .Err(e) = try parse(raw) else { assert false; return }
+    assert e.reason == .Utf8
+}
+
+test "invalid string escapes and controls" {
+    for bad in [r#""\q""#, r#""\x00""#, r#""\u12""#, r#""\u12ag""#, r#""abc"#, "\"\n\""] {
+        assert (try parse(bad)).is_err()
+    }
+    for k in 0..32u64 {
+        let raw: [u8; 3] = ['"', k.to_u8(), '"']
+        assert (try parse(raw)).is_err()
+    }
+}
+
+test "bounded nesting, no recursion" {
+    let input = std.bytes.Bytes.new()
+    for _ in 0..MAX_DEPTH { input.push_byte('[') }
+    for _ in 0..MAX_DEPTH { input.push_byte(']') }
+    let doc = parse(input)?
+    assert doc.tokens().len() == MAX_DEPTH
+    input.clear()
+    for _ in 0..=MAX_DEPTH { input.push_byte('{'); input.push_str("\"x\":") }
+    let .Err(e) = try parse(input) else { assert false; return }
+    assert e.reason == .TooDeep
+}
+
+test "string exits in every SIMD lane and at end of input" {
+    for n in 0..130u64 {
+        let input = std.bytes.Bytes.new()
+        input.push_byte('"')
+        for _ in 0..n { input.push_byte('a') }
+        input.push_byte('"')
+        for _ in 0..33u64 { input.push_byte(' ') }
+        let doc = parse(input)?
+        let .Some(bytes) = doc.root().string_bytes() else { assert false; return }
+        assert bytes.len() == n
+    }
+}
+
+test "switch between consecutive literals, nested data, numbers and strings" {
+    let doc = parse(r#"[null,false,true,0,[true,false, null], "a",{},true]"#)?
+    let root = doc.root()
+    assert root.len() == .Some(8)
+    let .Some(last) = root.at(7) else { assert false; return }
+    assert last.as_bool() == .Some(true)
+    let .Some(sub) = root.at(4) else { assert false; return }
+    assert sub.len() == .Some(3)
+    for bad in ["[true,false,]", "[true,alse]", "[null,ftrue]", "[null,truefalse]", "[false,nul]"] {
+        assert (try parse(bad)).is_err()
+    }
+}

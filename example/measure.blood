@@ -1,0 +1,31 @@
+namespace example.measure
+
+// Time a full parse and drop of each native document. The black box keeps
+// the token count observable without walking or converting it to a tree.
+priv fn sample(src: [u8], loops: u64) -> u64 fails { bloodjson.Error } {
+    let start = std.perf.now_ns()
+    for _ in 0..loops {
+        let doc = bloodjson.parse(src)?
+        let _ = doc.tokens().len().black_box()
+    }
+    std.perf.now_ns() - start
+}
+
+/// Read the source once, then print (iterations, nanoseconds) for each batch.
+/// The Python driver handles the fixture list, medians and output format.
+pub fn main() fails { std.sys.IoError, bloodjson.Error } {
+    provide { std.sys.Host } {
+        let src = std.sys.Stdio.read_all_bytes(std.u32.MAX.to_u64())?
+        let loops = 1u64
+        let elapsed = sample(src, loops)?
+        while elapsed < 5_000_000 && loops < 10_000_000 {
+            loops *= 5
+            elapsed = sample(src, loops)?
+        }
+        loops = std.num.max(1u64, loops * 40_000_000 / std.num.max(1u64, elapsed))
+        for _ in 0..13u64 {
+            let ns = sample(src, loops)?
+            std.sys.Stdio.write_out("$loops $ns\n")?
+        }
+    }
+}

@@ -1,0 +1,68 @@
+namespace bloodjson
+
+@inline(always)
+priv fn digit(c: u8) -> bool { c.wrapping_sub('0') <= 9 }
+
+// Every value below, including 10^18, is exactly representable in binary64.
+priv const POW10: [f64; 19] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
+    1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18
+]
+
+/// Capture the magnitude while recognizing the integer. More than 19
+/// digits always takes the wide path, so the wrapped result is never used.
+@inline
+priv fn number(s: [u8], mut at: u64) -> Token fails { Error } {
+    let start = at
+    let neg = s[start] == '-'
+    let i = if neg { start + 1 } else { start }
+    if i == s.len() || !digit(s[i]) { fail Error { at: i, reason: .Digit } }
+    let first = i
+    let magnitude = (s[i] - '0').to_u64()
+    i += 1
+    if magnitude == 0 {
+        if i < s.len() && digit(s[i]) { fail Error { at: i, reason: .LeadingZero } }
+    } else {
+        while i < s.len() && digit(s[i]) {
+            magnitude = magnitude.wrapping_mul(10).wrapping_add((s[i] - '0').to_u64())
+            i += 1
+        }
+    }
+    let fractional = i < s.len() && s[i] == '.'
+    let point = i
+    if fractional {
+        i += 1
+        if i == s.len() || !digit(s[i]) { fail Error { at: i, reason: .Digit } }
+        while i < s.len() && digit(s[i]) {
+            magnitude = magnitude.wrapping_mul(10).wrapping_add((s[i] - '0').to_u64())
+            i += 1
+        }
+    }
+    let exponent = i < s.len() && (s[i] == 'e' || s[i] == 'E')
+    if exponent {
+        i += 1
+        if i < s.len() && (s[i] == '+' || s[i] == '-') { i += 1 }
+        if i == s.len() || !digit(s[i]) { fail Error { at: i, reason: .Digit } }
+        while i < s.len() && digit(s[i]) { i += 1 }
+    }
+    at = i
+    if fractional || exponent {
+        // Clinger's fast path: one correctly rounded division of exact
+        // operands. Up to 19 digits plus the point fit without wrapping.
+        if !exponent && i - first <= 20 && magnitude <= 9007199254740992 {
+            let x = magnitude.to_i64().to_f64() / POW10[i - point - 1]
+            let value = if neg { -x } else { x }
+            return Token { tag: FLOAT, size: 0, data: value.to_bits() }
+        }
+        let f = std.num.parse_f64_bytes(s[start..i]) catch {
+            std.Malformed { at: j } => fail Error { at: start + j, reason: .Digit }
+        }
+        return Token { tag: FLOAT, size: 0, data: f.to_bits() }
+    }
+    let limit: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    if i - first > 19 || magnitude > limit {
+        return Token { tag: BIG, size: (i - start).to_u32(), data: start }
+    }
+    let bits = if neg { 0u64.wrapping_sub(magnitude) } else { magnitude }
+    Token { tag: INT, size: 0, data: bits }
+}

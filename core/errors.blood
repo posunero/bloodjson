@@ -1,0 +1,32 @@
+namespace bloodjson
+
+/// The first byte that could not be parsed. Offsets are zero-based.
+@derive(Copy, Show)
+pub struct Error { at: u64, reason: Reason }
+
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    Value, Key, Colon, ArrayEnd, ObjectEnd, Extra, StringEnd, Control,
+    Escape, Hex, Digit, LeadingZero, Literal, Utf8, TooDeep, TooLong
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e.reason {
+        .Value => "Expecting value",
+        .Key => "Expecting property name enclosed in double quotes",
+        .Colon => "Expecting ':' delimiter",
+        .ArrayEnd => "Expecting ',' or ']'",
+        .ObjectEnd => "Expecting ',' or '}'",
+        .Extra => "Extra data",
+        .StringEnd => "Unterminated string",
+        .Control => "Invalid control character in string",
+        .Escape => "Invalid escape sequence",
+        .Hex => "Expected four hexadecimal digits after Unicode escape",
+        .Digit => "Expected a decimal digit",
+        .LeadingZero => "Leading zero in number",
+        .Literal => "Invalid literal",
+        .Utf8 => "Invalid UTF-8",
+        .TooDeep => "Maximum JSON nesting depth exceeded",
+        .TooLong => "Input larger than 4 GiB minus one byte"
+    }
+}

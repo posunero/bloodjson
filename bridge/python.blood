@@ -1,0 +1,19 @@
+namespace pybridge
+
+// The C adapter owns the input and all Python references. Both callbacks
+// consume their slices synchronously, before the Blood document is freed.
+extern service Python {
+    fn build(context: u64, nodes: [bloodjson.Token], decoded: [u8]) -> i32 = "bj_build"
+    fn error(context: u64, at: u64, message: [u8]) -> i32 = "bj_error"
+}
+
+@export("bj_parse")
+pub fn parse(context: u64, src: [u8], is_text: u8) -> i32 needs { Python } {
+    let doc = try {
+        if is_text == 1 { bloodjson.parse_prevalidated_utf8(src)? }
+        else { bloodjson.parse(src)? }
+    } catch {
+        e => return Python.error(context, e.at, e.message())
+    }
+    Python.build(context, doc.tokens(), doc.strings())
+}
